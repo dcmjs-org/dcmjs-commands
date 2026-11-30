@@ -1,14 +1,17 @@
 name: Publish to npm
 
+# semantic-release reads the commits since the last tag, picks the next version,
+# publishes to npm, and creates the GitHub release and tag.
 # npm trusted publishing (OIDC): no NPM_TOKEN. The trust on npmjs.com names
 # this file and the `publish` environment.
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
-  contents: read
+  contents: write
+  issues: write
+  pull-requests: write
   id-token: write
 
 jobs:
@@ -20,13 +23,20 @@ jobs:
         with:
           persist-credentials: false
 
+      # No registry-url: its .npmrc expects a NODE_AUTH_TOKEN that trusted publishing does not use.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: "https://registry.npmjs.org"
 
       - name: Install
         run: npm ci
+
+      # A failed check stops the job, so semantic-release runs only on a passing build.
+      - name: Lint
+        run: npm run lint
+
+      - name: Format check
+        run: npm run format:check
 
       - name: Test
         run: npm test
@@ -36,11 +46,7 @@ jobs:
       - name: Bundle dcmjs and dcmjs-dimse
         run: npm pkg set 'bundleDependencies[]=dcmjs' 'bundleDependencies[]=dcmjs-dimse'
 
-      # A prerelease version (for example 0.2.0-beta.1) goes to the `next` tag, so `latest` stays stable.
-      - name: Publish
-        run: |
-          if node -p "require('./package.json').version" | grep -q -- '-'; then
-            npm publish --tag next
-          else
-            npm publish
-          fi
+      - name: Semantic release
+        run: npx semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
