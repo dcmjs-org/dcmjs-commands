@@ -13,6 +13,14 @@ import { exitOnEpipe } from "../src/utils/exitOnEpipe.js";
 // `dicomwebjs dump url | head` must end quietly when head closes the pipe
 exitOnEpipe();
 
+/** The DICOM JSON array at `url`; throws when the answer is not an array. */
+async function readDicomJsonArray(url, options) {
+  const result = await dicomweb.readDicomWeb(url, options);
+  if (Array.isArray(result)) return result;
+  const type = result?.contentType || "no content type";
+  throw new Error(`expected a DICOM JSON array from ${url}, got ${type}`);
+}
+
 const program = new Command();
 
 program
@@ -29,7 +37,7 @@ program
   .option("--quiet", "errors only")
   .action(async (fileName, options) => {
     setOptions(options);
-    const qido = await dicomweb.readDicomWeb(fileName, options);
+    const qido = await readDicomJsonArray(fileName, options);
     for (const dict of qido) {
       dumpDicom({ dict });
     }
@@ -45,7 +53,7 @@ program
   .option("--quiet", "errors only")
   .action(async (fileName, options) => {
     setOptions(options);
-    const qido = await dicomweb.readDicomWeb(fileName, options);
+    const qido = await readDicomJsonArray(fileName, options);
     for (const dict of qido) {
       instanceDicom({ dict }, options);
     }

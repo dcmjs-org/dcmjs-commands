@@ -10,7 +10,8 @@ export function httprequest(url, options = {}) {
     const isHttps = urlObj.protocol === "https:";
     const httpType = isHttps ? https : http;
 
-    const req = httpType.request(urlObj, (res) => {
+    const headers = { Accept: "application/dicom+json, application/json" };
+    const req = httpType.request(urlObj, { headers }, (res) => {
       if (res.statusCode < 200 || res.statusCode >= 300) {
         res.resume();
         return reject(
@@ -31,16 +32,27 @@ export function httprequest(url, options = {}) {
           const uncompressed =
             contentEncoding === "gzip" ? zlib.gunzipSync(buf) : buf;
 
+          // application/json, application/dicom+json, or any other +json type
+          const isJson = /^[^;]*[/+]json\s*(;|$)/i.test(contentType);
           if (isMultipart) {
             resolve({ multipart: true, buffer: uncompressed, contentType });
-          } else {
-            // application/json, application/dicom+json, or any other +json type
-            if (/^[^;]*[/+]json\s*(;|$)/i.test(contentType)) {
-              const json = JSON.parse(uncompressed.toString());
-              resolve(json);
-            } else {
-              resolve(uncompressed);
+          } else if (
+            res.statusCode === 204 ||
+            (isJson && !uncompressed.length)
+          ) {
+            // the DicomWebFetch.json rule: no content is an empty result
+            resolve([]);
+          } else if (isJson) {
+            let json;
+            try {
+              json = JSON.parse(uncompressed.toString());
+            } catch (e) {
+              throw new Error(`Invalid JSON from ${url}: ${e.message}`);
             }
+            resolve(json);
+          } else {
+            uncompressed.contentType = contentType;
+            resolve(uncompressed);
           }
         } catch (e) {
           reject(e);

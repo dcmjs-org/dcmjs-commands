@@ -5,6 +5,7 @@ import os from "os";
 import path from "path";
 import zlib from "zlib";
 import http from "http";
+import { execFile } from "child_process";
 import { readDicomWeb, readDicomWebFile } from "../src/dicomweb.js";
 
 let tmpDir;
@@ -41,6 +42,28 @@ test("readDicomWeb routes http URLs to the web client", async () => {
   try {
     const result = await readDicomWeb(`http://127.0.0.1:${port}/studies`);
     expect(result).toEqual(payload);
+  } finally {
+    server.close();
+  }
+});
+
+test("dicomwebjs dump exits 1 and names the URL when the answer is not DICOM JSON", async () => {
+  const server = http.createServer((req, res) => {
+    res.setHeader("content-type", "text/plain");
+    res.end("[]");
+  });
+  await new Promise((resolve) => server.listen(0, resolve));
+  const url = `http://127.0.0.1:${server.address().port}/studies`;
+  try {
+    const { code, stderr } = await new Promise((resolve) => {
+      const bin = path.join(process.cwd(), "bin", "dicomwebjs.js");
+      execFile(process.execPath, [bin, "dump", url], (err, _out, stderr) =>
+        resolve({ code: err?.code ?? 0, stderr })
+      );
+    });
+    expect(code).toBe(1);
+    expect(stderr).toContain(url);
+    expect(stderr).toContain("text/plain");
   } finally {
     server.close();
   }
