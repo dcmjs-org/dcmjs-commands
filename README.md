@@ -460,7 +460,8 @@ The per-frame codec API for other programs: `decodeFrame`, `encodeFrame`,
 `transcodeFrame`, `isBitstreamTranscode`, `imageInfoFromDict`, `hasDecoder`,
 the header helpers `photometricAfter` and `updatePixelHeader`, the output
 syntax table (`OUTPUT_SYNTAXES`, `resolveOutputSyntax`, the UID constants),
-and the compression rule `selectTargetSyntax`.
+the compression rule `selectTargetSyntax`, and the box downsample
+`downsampleBox` (8-bit interleaved data only).
 
 ```js
 import { selectTargetSyntax, transcodeFrame, imageInfoFromDict } from "@dcmjs-org/commands/pixel";

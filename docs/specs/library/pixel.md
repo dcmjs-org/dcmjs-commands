@@ -26,7 +26,8 @@ rules:
   module: `decodeFrame`, `encodeFrame`, `transcodeFrame`, `isBitstreamTranscode`,
   `imageInfoFromDict`, `hasDecoder`, `photometricAfter`, `updatePixelHeader`,
   `OUTPUT_SYNTAXES`, `OUTPUT_ALIASES`, `resolveOutputSyntax`, the UID constants,
-  `selectTargetSyntax` and `DEFAULT_RULES`.
+  `selectTargetSyntax` and `DEFAULT_RULES`. It also imports `downsampleBox`, which works on
+  8-bit interleaved data only (`{ data: Uint8Array, width, height, spp }`).
 - **PL-U2.** `selectTargetSyntax(metadata, { incomingTransferSyntax, rules })` reads the
   DICOMweb JSON metadata of one instance and gives `{ target, reason, incoming }`.
   `target: null` keeps the frame unchanged. `reason` says why, in text that a log can show.
