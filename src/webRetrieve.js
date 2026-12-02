@@ -34,7 +34,8 @@ export function httprequest(url, options = {}) {
           if (isMultipart) {
             resolve({ multipart: true, buffer: uncompressed, contentType });
           } else {
-            if (contentType.includes("application/json")) {
+            // application/json, application/dicom+json, or any other +json type
+            if (/^[^;]*[/+]json\s*(;|$)/i.test(contentType)) {
               const json = JSON.parse(uncompressed.toString());
               resolve(json);
             } else {

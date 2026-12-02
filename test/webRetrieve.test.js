@@ -26,6 +26,21 @@ test("parses application/json responses", async () => {
   }
 });
 
+test("parses application/dicom+json responses", async () => {
+  const server = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/dicom+json; charset=utf-8");
+    res.end(JSON.stringify([{ "00080018": { vr: "UI" } }]));
+  });
+  const port = await listen(server);
+  try {
+    expect(await httprequest(`http://127.0.0.1:${port}/`)).toEqual([
+      { "00080018": { vr: "UI" } },
+    ]);
+  } finally {
+    server.close();
+  }
+});
+
 test("gunzips gzip content-encoding", async () => {
   const server = http.createServer((req, res) => {
     res.setHeader("content-type", "application/json");
