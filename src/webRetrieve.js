@@ -4,6 +4,12 @@ import zlib from "zlib";
 
 const DEFAULT_TIMEOUT_MS = 30000;
 
+/**
+ * GET `url`. Resolves to `[]` for a 204 or an empty body; to the parsed
+ * value for a JSON media type (an object also gets a non-enumerable
+ * `contentType`); to `{ multipart: true, buffer, contentType }` for
+ * multipart/related; else to the raw `Buffer` with a `contentType` property.
+ */
 export function httprequest(url, options = {}) {
   return new Promise((resolve, reject) => {
     const urlObj = new URL(url);
@@ -36,10 +42,7 @@ export function httprequest(url, options = {}) {
           const isJson = /^[^;]*[/+]json\s*(;|$)/i.test(contentType);
           if (isMultipart) {
             resolve({ multipart: true, buffer: uncompressed, contentType });
-          } else if (
-            res.statusCode === 204 ||
-            (isJson && !uncompressed.length)
-          ) {
+          } else if (res.statusCode === 204 || !uncompressed.length) {
             // the DicomWebFetch.json rule: no content is an empty result
             resolve([]);
           } else if (isJson) {
@@ -48,6 +51,12 @@ export function httprequest(url, options = {}) {
               json = JSON.parse(uncompressed.toString());
             } catch (e) {
               throw new Error(`Invalid JSON from ${url}: ${e.message}`);
+            }
+            if (json && typeof json === "object" && !Array.isArray(json)) {
+              // non-enumerable, so the parsed value compares equal to plain JSON
+              Object.defineProperty(json, "contentType", {
+                value: contentType,
+              });
             }
             resolve(json);
           } else {
