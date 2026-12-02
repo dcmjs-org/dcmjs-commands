@@ -26,6 +26,29 @@ test("parses application/json responses", async () => {
   }
 });
 
+test("parses application/dicom+json responses", async () => {
+  const server = http.createServer((req, res) => {
+    res.setHeader(
+      "content-type",
+      req.url === "/bin"
+        ? "application/octet-stream"
+        : "application/dicom+json; charset=utf-8"
+    );
+    // an empty search result has no body
+    res.end(req.url === "/" ? JSON.stringify([{ "00080018": {} }]) : "");
+  });
+  const port = await listen(server);
+  try {
+    expect(await httprequest(`http://127.0.0.1:${port}/`)).toEqual([
+      { "00080018": {} },
+    ]);
+    expect(await httprequest(`http://127.0.0.1:${port}/empty`)).toEqual([]);
+    expect(await httprequest(`http://127.0.0.1:${port}/bin`)).toEqual([]);
+  } finally {
+    server.close();
+  }
+});
+
 test("gunzips gzip content-encoding", async () => {
   const server = http.createServer((req, res) => {
     res.setHeader("content-type", "application/json");
