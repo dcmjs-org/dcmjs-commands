@@ -28,3 +28,4 @@ export {
   DEFLATED_IMAGE_FRAME,
 } from "./transferSyntaxes.js";
 export { selectTargetSyntax, DEFAULT_RULES } from "./selectTargetSyntax.js";
+export { downsampleBox } from "./resample.js";
