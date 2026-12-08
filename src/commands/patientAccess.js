@@ -7,10 +7,15 @@
 // authorize via SMART App Launch (public client + PKCE, loopback
 // redirect), search ImagingStudy?patient=...&_include=ImagingStudy:endpoint,
 // and retrieve each study over WADO-RS at the resolved Endpoint.address
-// with the same Bearer token — into a Static-DICOMweb tree or Part 10
-// files, reusing the `dicomwebjs download`/`part10` machinery.
+// with the same Bearer token. Each released series is downloaded as the
+// server stores it (Part 10, transfer-syntax=*) into a temporary
+// directory, and the `dicomwebjs download`/`part10` machinery then writes
+// the Static-DICOMweb tree or the Part 10 files from that local copy.
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { DicomAccess } from "../access/DicomAccess.js";
 import {
   fetchSmartConfiguration,
@@ -31,6 +36,7 @@ import {
   runLoopbackListener,
 } from "../smart/appLaunch.js";
 import { searchImagingStudies } from "../smart/imagingStudy.js";
+import { downloadStudy, retrievalPlan } from "../smart/retrieve.js";
 import {
   buildFhirLayer,
   writeFhirLayer,
@@ -312,6 +318,7 @@ export async function runPatientAccess({
   listen = runLoopbackListener,
   prompt = promptForCode,
   openBrowser = defaultOpenBrowser,
+  download = downloadStudy,
 }) {
   let flags;
   try {
@@ -481,24 +488,24 @@ export async function runPatientAccess({
         `${studies.length === 1 ? "study" : "studies"} for patient ` +
         `${patientLabel} at ${serverLabel}`
     );
-    // A study is retrieved from its study-level WADO-RS Endpoint. Another
-    // Endpoint type (a viewer, QIDO-RS) is not a retrieval target, and a
-    // study can have none: metadata only, or not retrievable yet.
+    // A series is retrieved from its own WADO-RS Endpoint, or from the
+    // study's. Another Endpoint type (a viewer, QIDO-RS) is not a
+    // retrieval target, and a study can have none: metadata only, or not
+    // retrievable yet.
     const retrievable = [];
     for (const entry of studies) {
-      const { study, studyInstanceUID, wadoBase, accessions } = entry;
+      const { study, studyInstanceUID, accessions } = entry;
       const description = study.description || study.modality?.[0]?.code || "";
       const accession = accessionLabel(accessions);
+      const wadoBases = [
+        ...new Set(retrievalPlan(entry).requests.map((r) => r.wadoBase)),
+      ];
       let where;
       if (study.status === "entered-in-error") {
         where = "not retrievable (entered in error)";
-      } else if (wadoBase) {
-        where = `endpoint=${wadoBase}`;
-        retrievable.push(entry);
-      } else if (entry.seriesWadoBases.size > 0) {
-        where =
-          "not retrieved (WADO-RS endpoints at series level only, " +
-          "which this command does not retrieve yet)";
+      } else if (wadoBases.length > 0) {
+        where = `endpoint=${wadoBases.join(", ")}`;
+        retrievable.push({ ...entry, wadoBases });
       } else {
         where = "not retrievable (no WADO-RS endpoint)";
       }
@@ -535,7 +542,7 @@ export async function runPatientAccess({
         // absent or non-URL base; the other one carries the trust
       }
     }
-    for (const { wadoBase } of retrievable) {
+    for (const wadoBase of new Set(retrievable.flatMap((r) => r.wadoBases))) {
       assertEndpointAllowed(wadoBase, {
         trustedOrigins,
         allowCrossOrigin: Boolean(values["allow-cross-origin-endpoints"]),
@@ -546,33 +553,89 @@ export async function runPatientAccess({
       scheme: "file",
       isDestination: true,
     });
-    const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-    for (const { studyInstanceUID, wadoBase } of retrievable) {
-      const source = await createAccess(wadoBase, { headers });
-      const srcStudy = await source.queryStudy(studyInstanceUID);
-      await destination.store(srcStudy, { ...FORMATS[flags.format]() });
-      stdout(
-        `patient-access: study ${studyInstanceUID} → ` +
-          `${values.output}/studies/${studyInstanceUID}`
-      );
-
-      if (values.fhir) {
-        // The Patient here is rebuilt from instance tags — the FHIR
-        // server's Patient resource is a reference in ImagingStudy.subject,
-        // not part of the search Bundle.
-        const layer = buildFhirLayer({
-          naturals: collectStudyNaturals(srcStudy),
-          wadoRoot: wadoBase,
-        });
-        for (const warning of layer.warnings) {
-          stderr(`patient-access: warning: ${warning}`);
-        }
-        const fhirDir = writeFhirLayer(values.output, layer);
+    let incomplete = 0;
+    for (const entry of retrievable) {
+      const { studyInstanceUID } = entry;
+      // The download holds patient data: it goes to a private temporary
+      // directory, and that is removed whatever happens next.
+      const stage = fs.mkdtempSync(path.join(os.tmpdir(), "patient-access-"));
+      try {
+        const result = await download({ entry, token, directory: stage });
+        const syntaxes = Object.entries(result.transferSyntaxes)
+          .map(([uid, count]) => `${count} × ${uid}`)
+          .join(", ");
         stdout(
-          `patient-access: fhir: Patient/${layer.patient.id}, ` +
-            `ImagingStudy/${layer.imagingStudy.id} → ${fhirDir}`
+          `patient-access: study ${studyInstanceUID}: ${result.files} ` +
+            `${result.files === 1 ? "instance" : "instances"} as stored` +
+            `${syntaxes ? ` (transfer syntax ${syntaxes})` : ""}`
         );
+        if (result.expected !== undefined && result.expected !== result.files) {
+          stderr(
+            `patient-access: note: the ImagingStudy lists ` +
+              `${result.expected} instances for ${studyInstanceUID} and ` +
+              `the server sent ${result.files}`
+          );
+        }
+        for (const seriesUID of result.unreachableSeries) {
+          stderr(
+            `patient-access: warning: series ${seriesUID} has no WADO-RS ` +
+              `endpoint and was not retrieved`
+          );
+        }
+        for (const failure of result.failed) {
+          const what = failure.sopInstanceUID
+            ? `instance ${failure.sopInstanceUID}`
+            : failure.seriesUID
+              ? `series ${failure.seriesUID}`
+              : `study ${studyInstanceUID}`;
+          stderr(
+            `patient-access: warning: ${what} was not retrieved ` +
+              `(HTTP ${failure.status}` +
+              `${failure.status === 406 ? ": the server cannot send it in any transfer syntax" : ""})`
+          );
+        }
+        if (result.failed.length > 0 || result.unreachableSeries.length > 0) {
+          incomplete++;
+        }
+        if (result.files === 0) {
+          continue;
+        }
+        const source = await createAccess(stage, { scheme: "file" });
+        const srcStudy = await source.queryStudy(studyInstanceUID);
+        await destination.store(srcStudy, { ...FORMATS[flags.format]() });
+        stdout(
+          `patient-access: study ${studyInstanceUID} → ` +
+            `${values.output}/studies/${studyInstanceUID}`
+        );
+
+        if (values.fhir) {
+          // The Patient here is rebuilt from instance tags — the FHIR
+          // server's Patient resource is a reference in
+          // ImagingStudy.subject, not part of the search Bundle.
+          const layer = buildFhirLayer({
+            naturals: collectStudyNaturals(srcStudy),
+            wadoRoot: entry.wadoBases[0],
+          });
+          for (const warning of layer.warnings) {
+            stderr(`patient-access: warning: ${warning}`);
+          }
+          const fhirDir = writeFhirLayer(values.output, layer);
+          stdout(
+            `patient-access: fhir: Patient/${layer.patient.id}, ` +
+              `ImagingStudy/${layer.imagingStudy.id} → ${fhirDir}`
+          );
+        }
+      } finally {
+        fs.rmSync(stage, { recursive: true, force: true });
       }
+    }
+    if (incomplete > 0) {
+      stderr(
+        `patient-access: ${incomplete} of ${retrievable.length} ` +
+          `${retrievable.length === 1 ? "study" : "studies"} came back ` +
+          `incomplete — see the warnings above`
+      );
+      return 1;
     }
     stdout(
       `patient-access: ${retrievable.length} ` +

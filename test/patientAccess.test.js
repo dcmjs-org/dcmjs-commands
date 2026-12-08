@@ -5,6 +5,7 @@
 // (global fetch — no network), and the retrieval leg against injected
 // DicomAccess fakes carrying the Bearer header.
 
+import fs from "node:fs";
 import { runPatientAccess } from "../src/commands/patientAccess.js";
 import { runCli } from "../src/cli.js";
 
@@ -94,6 +95,30 @@ function mockGlobalFetch(routes) {
   return calls;
 }
 
+/**
+ * A download leg that touches no network: it records what it was asked
+ * for and reports one instance, as stored, per study.
+ */
+function fakeDownload(calls = [], result = {}) {
+  return async ({ entry, token, directory }) => {
+    calls.push({
+      studyInstanceUID: entry.studyInstanceUID,
+      wadoBase: entry.wadoBase,
+      token,
+      directory,
+      directoryExisted: fs.existsSync(directory),
+    });
+    return {
+      files: 1,
+      expected: undefined,
+      failed: [],
+      transferSyntaxes: { "1.2.840.10008.1.2.4.70": 1 },
+      unreachableSeries: [],
+      ...result,
+    };
+  };
+}
+
 async function run(values, overrides = {}) {
   const out = capture();
   const err = capture();
@@ -101,6 +126,7 @@ async function run(values, overrides = {}) {
     values,
     stdout: out.write,
     stderr: err.write,
+    download: fakeDownload(),
     ...overrides,
   });
   return { code, out: out.lines.join("\n"), err: err.lines.join("\n") };
@@ -270,9 +296,10 @@ describe("retrieval leg (injected DicomAccess fakes)", () => {
     return { calls, createAccess };
   }
 
-  test("each study is fetched from its own WADO base with the Bearer header", async () => {
+  test("each study is downloaded from its own WADO base with the token, then stored from the local copy", async () => {
     mockGlobalFetch([["/ImagingStudy?", jsonResponse(BUNDLE)]]);
     const { calls, createAccess } = makeFakes();
+    const downloads = [];
     const { code, out } = await run(
       {
         "imaging-url": "https://img.example/fhir",
@@ -280,29 +307,74 @@ describe("retrieval leg (injected DicomAccess fakes)", () => {
         patient: "p1",
         output: "/tmp/pa-out",
       },
-      { createAccess }
+      { createAccess, download: fakeDownload(downloads) }
     );
     expect(code).toBe(0);
-    // destination first, then one source per distinct endpoint
+    expect(
+      downloads.map(({ studyInstanceUID, wadoBase, token }) => ({
+        studyInstanceUID,
+        wadoBase,
+        token,
+      }))
+    ).toEqual([
+      {
+        studyInstanceUID: "1.2.3.4",
+        wadoBase: "https://img.example/wado/abc",
+        token: "tok-9",
+      },
+      {
+        studyInstanceUID: "5.6.7.8",
+        wadoBase: "https://img.example/wado/xyz",
+        token: "tok-9",
+      },
+    ]);
+    // destination first, then one local source per study: the directory
+    // the download went to, which is gone when the run ends
     expect(calls.created[0]).toEqual({
       url: "/tmp/pa-out",
       options: { scheme: "file", isDestination: true },
     });
     const sources = calls.created.slice(1);
-    expect(sources.map((c) => c.url)).toEqual([
-      "https://img.example/wado/abc",
-      "https://img.example/wado/xyz",
-    ]);
+    expect(sources.map((c) => c.url)).toEqual(
+      downloads.map((d) => d.directory)
+    );
+    for (const { directory, directoryExisted } of downloads) {
+      expect(directoryExisted).toBe(true);
+      expect(fs.existsSync(directory)).toBe(false);
+    }
+    // the token never goes into the local source
     for (const source of sources) {
-      expect(source.options.headers).toEqual({
-        Authorization: "Bearer tok-9",
-      });
+      expect(source.options).toEqual({ scheme: "file" });
     }
     expect(calls.queried).toEqual(["1.2.3.4", "5.6.7.8"]);
     // default format is the Static-DICOMweb tree
     expect(calls.stored[0].storeOptions.part10).toBe(false);
     expect(calls.stored[0].storeOptions.frames).toBe(true);
+    expect(out).toMatch(/1 instance as stored \(transfer syntax 1 × 1\.2\.840/);
     expect(out).toMatch(/2 studies retrieved to \/tmp\/pa-out \(dicomweb\)/);
+  });
+
+  test("a series the server refuses makes the run exit 1, after the rest is stored", async () => {
+    mockGlobalFetch([["/ImagingStudy?", jsonResponse(BUNDLE)]]);
+    const { calls, createAccess } = makeFakes();
+    const { code, err } = await run(
+      {
+        "imaging-url": "https://img.example/fhir",
+        token: "t",
+        patient: "p1",
+        output: "/tmp/pa-out",
+      },
+      {
+        createAccess,
+        download: fakeDownload([], {
+          failed: [{ seriesUID: "1.2.3.4.1", status: 406 }],
+        }),
+      }
+    );
+    expect(code).toBe(1);
+    expect(calls.stored).toHaveLength(2);
+    expect(err).toMatch(/series 1\.2\.3\.4\.1 was not retrieved \(HTTP 406/);
+    expect(err).toMatch(/2 of 2 studies came back incomplete/);
   });
 
   test("--format part10 flips the store preset", async () => {

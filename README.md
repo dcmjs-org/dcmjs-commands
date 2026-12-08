@@ -295,15 +295,17 @@ Expect long runs on large slides: a 229079 x 98511 JPEG slide (5 levels,
 ### patient-access
 
 Retrieve a patient's imaging per the [Argonaut SMART Imaging Access
-IG](https://build.fhir.org/ig/argonautproject/smart-imaging/): SMART
-configuration discovery, App Launch (PKCE) authorization, an
-`ImagingStudy?patient=…&_include=ImagingStudy:endpoint` search, Endpoint
-resolution, and WADO-RS retrieval with the same Bearer token.
+IG](https://build.fhir.org/ig/argonautproject/smart-imaging/) (the
+December 2026 draft): SMART configuration discovery of one or more
+imaging servers, App Launch (PKCE) authorization, an
+`ImagingStudy?patient=…&_include=ImagingStudy:endpoint` search at each,
+Endpoint resolution, and WADO-RS retrieval of each released series as the
+server stores it, with the same Bearer token.
 
 ```bash
-# list what is available (no download), against the Argonaut reference stack
-dcmjs patient-access --imaging-url https://imaging.argo.run/open/fhir \
-  --patient <fhir-patient-id> --token open --dry-run
+# list what is available (no download)
+dcmjs patient-access --fhir-url <clinical-fhir-base> \
+  --patient <fhir-patient-id> --token <bearer> --dry-run
 
 # pull one study as Part 10 files
 dcmjs patient-access --imaging-url <imaging-fhir-base> --patient <id> \
@@ -312,7 +314,11 @@ dcmjs patient-access --imaging-url <imaging-fhir-base> --patient <id> \
 # interactive SMART App Launch (opens a loopback listener, prints the
 # authorization URL; --paste-code if the loopback cannot be reached)
 dcmjs patient-access --fhir-url <clinical-fhir-base> --client-id <id> \
-  --patient <id> -o ./out
+  --scope "launch/patient patient/ImagingStudy.rs" -o ./out
+
+# one study by accession number
+dcmjs patient-access --fhir-url <clinical-fhir-base> --client-id <id> \
+  --accession <accession-number> -o ./out
 ```
 
 See the `patient-access` section of [EXAMPLES.md](EXAMPLES.md) for a real
