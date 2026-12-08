@@ -196,7 +196,7 @@ describe("--token --dry-run end-to-end (mocked server)", () => {
     expect(code).toBe(0);
     const query = new URL(calls[1].url).searchParams;
     expect(query.get("_lastUpdated")).toBe("gt2026-01-01");
-    expect(query.get("identifier")).toBe("urn:oid:1.2.3.4");
+    expect(query.get("identifier")).toBe("urn:dicom:uid|urn:oid:1.2.3.4");
     expect(out).toMatch(/0 studies/);
   });
 
@@ -532,5 +532,265 @@ describe("endpoint policy (the token only goes where it belongs)", () => {
     );
     expect(code).toBe(0);
     expect(err).not.toMatch(/not https/);
+  });
+});
+
+describe("SMART Imaging Access dec-10 draft (several endpoints, Patient namespaces)", () => {
+  const CLINICAL = "https://clinical.example.org/fhir";
+  const FACADE = "https://imaging.example.org/fhir";
+  const RIS = "https://ris.example.org/fhir";
+  const WADO = {
+    system: "http://terminology.hl7.org/CodeSystem/endpoint-connection-type",
+    code: "dicom-wado-rs",
+  };
+  const CONFIG = {
+    authorization_endpoint: "https://clinical.example.org/authorize",
+    token_endpoint: "https://clinical.example.org/token",
+    grant_types_supported: ["authorization_code"],
+    capabilities: ["launch-standalone"],
+    associated_endpoints: [
+      {
+        url: FACADE,
+        capabilities: ["smart-imaging-access"],
+        patient_reference_base: CLINICAL,
+      },
+      { url: RIS, capabilities: ["smart-imaging-access"] },
+    ],
+  };
+  const study = (id, uid, extra = {}) => ({
+    resource: {
+      resourceType: "ImagingStudy",
+      id,
+      status: "available",
+      identifier: [{ system: "urn:dicom:uid", value: `urn:oid:${uid}` }],
+      ...extra,
+    },
+  });
+  const withEndpoint = {
+    endpoint: [{ reference: "#e" }],
+    contained: [
+      {
+        resourceType: "Endpoint",
+        id: "e",
+        connectionType: WADO,
+        address: "https://imaging.example.org/dicom-web",
+      },
+    ],
+  };
+  const FACADE_BUNDLE = {
+    resourceType: "Bundle",
+    entry: [
+      study("a", "1.2.3", {
+        ...withEndpoint,
+        identifier: [
+          { system: "urn:dicom:uid", value: "urn:oid:1.2.3" },
+          {
+            type: {
+              coding: [
+                {
+                  system: "http://terminology.hl7.org/CodeSystem/v2-0203",
+                  code: "ACSN",
+                },
+              ],
+            },
+            value: "ACC-42",
+          },
+        ],
+      }),
+      {
+        resource: {
+          resourceType: "OperationOutcome",
+          issue: [
+            {
+              severity: "warning",
+              code: "incomplete",
+              diagnostics: "A backing imaging source is unavailable.",
+            },
+          ],
+        },
+        search: { mode: "outcome" },
+      },
+    ],
+  };
+  const RIS_BUNDLE = {
+    resourceType: "Bundle",
+    entry: [
+      // the same study as the facade returns, and one with no Endpoint
+      study("x", "1.2.3", withEndpoint),
+      study("y", "7.8.9"),
+    ],
+  };
+  const routes = [
+    ["/.well-known/smart-configuration", jsonResponse(CONFIG)],
+    [`${FACADE}/ImagingStudy`, jsonResponse(FACADE_BUNDLE)],
+    [`${RIS}/ImagingStudy`, jsonResponse(RIS_BUNDLE)],
+  ];
+  const searchOf = (calls, base) =>
+    new URL(calls.find((c) => c.url.startsWith(`${base}/ImagingStudy`)).url)
+      .searchParams;
+
+  /** Runs the App Launch leg with a token response of the test. */
+  async function launch(tokenResponse, values = {}) {
+    const calls = mockGlobalFetch([
+      ...routes,
+      ["/token", jsonResponse({ access_token: "tok", ...tokenResponse })],
+    ]);
+    let authUrl;
+    const result = await run(
+      {
+        "fhir-url": CLINICAL,
+        "client-id": "app",
+        "dry-run": true,
+        ...values,
+      },
+      {
+        openBrowser: (url) => {
+          authUrl = new URL(url);
+        },
+        listen: async () => ({
+          code: "c1",
+          state: authUrl.searchParams.get("state"),
+        }),
+      }
+    );
+    return { ...result, calls };
+  }
+
+  test("each endpoint is searched with the Patient the grant names for it", async () => {
+    const { code, out, err, calls } = await launch({
+      patient: "123",
+      authorization_details: [
+        {
+          type: "smart_on_fhir",
+          locations: [FACADE],
+          patient: `${CLINICAL}/Patient/123`,
+        },
+        { type: "smart_on_fhir", locations: [RIS], patient: "987" },
+      ],
+    });
+    expect(err).toMatch(/incomplete.*backing imaging source/);
+    expect(code).toBe(0);
+    expect(searchOf(calls, FACADE).get("patient")).toBe(
+      `${CLINICAL}/Patient/123`
+    );
+    expect(searchOf(calls, RIS).get("patient")).toBe("987");
+    // 1.2.3 comes from both endpoints and is listed once
+    expect(out).toMatch(/2 studies/);
+    expect(out.match(/1\.2\.3 /g)).toHaveLength(1);
+    expect(out).toMatch(
+      /1\.2\.3 +accession=ACC-42 +endpoint=https:\/\/imaging/
+    );
+    expect(out).toMatch(/7\.8\.9 +not retrievable \(no WADO-RS endpoint\)/);
+  });
+
+  test("without a binding, a server that refuses the launch id is skipped with a warning", async () => {
+    const calls = mockGlobalFetch([
+      routes[0],
+      routes[1],
+      [`${RIS}/ImagingStudy`, jsonResponse({}, 403)],
+      ["/token", jsonResponse({ access_token: "tok", patient: "123" })],
+    ]);
+    let authUrl;
+    const { code, out, err } = await run(
+      { "fhir-url": CLINICAL, "client-id": "app", "dry-run": true },
+      {
+        openBrowser: (url) => {
+          authUrl = new URL(url);
+        },
+        listen: async () => ({
+          code: "c1",
+          state: authUrl.searchParams.get("state"),
+        }),
+      }
+    );
+    expect(code).toBe(0);
+    // anchored to the authorized server: the absolute Patient URL
+    expect(searchOf(calls, FACADE).get("patient")).toBe(
+      `${CLINICAL}/Patient/123`
+    );
+    // its own Patient records and no binding: the launch id is tried
+    expect(searchOf(calls, RIS).get("patient")).toBe("123");
+    expect(err).toMatch(/skipped an imaging endpoint.*ris\.example\.org.*403/s);
+    expect(out).toMatch(/1 study/);
+  });
+
+  test("a bare --patient id is not sent to a server with its own Patient records", async () => {
+    const calls = mockGlobalFetch(routes);
+    const { code, err } = await run({
+      "fhir-url": CLINICAL,
+      token: "tok",
+      patient: "123",
+      accession: "ACC-42",
+      "dry-run": true,
+    });
+    expect(code).toBe(0);
+    expect(searchOf(calls, FACADE).get("patient")).toBe(
+      `${CLINICAL}/Patient/123`
+    );
+    expect(searchOf(calls, FACADE).get("identifier")).toBe("ACC-42");
+    expect(calls.some((c) => c.url.startsWith(`${RIS}/ImagingStudy`))).toBe(
+      false
+    );
+    expect(err).toMatch(/ris\.example\.org.*--imaging-url/s);
+  });
+
+  test("--imaging-url with --patient searches that server with its own id", async () => {
+    const calls = mockGlobalFetch(routes);
+    const { code } = await run({
+      "fhir-url": CLINICAL,
+      "imaging-url": RIS,
+      token: "tok",
+      patient: "987",
+      "dry-run": true,
+    });
+    expect(code).toBe(0);
+    expect(searchOf(calls, RIS).get("patient")).toBe("987");
+  });
+
+  test("a study with no WADO-RS endpoint is listed and not retrieved", async () => {
+    mockGlobalFetch(routes);
+    const stored = [];
+    const { code, out } = await run(
+      {
+        "imaging-url": RIS,
+        token: "tok",
+        patient: "987",
+        output: "/tmp/out",
+        "allow-cross-origin-endpoints": true,
+      },
+      {
+        createAccess: async (url) => ({
+          queryStudy: async (uid) => ({ studyUID: uid, from: url }),
+          store: async (srcStudy) => stored.push(srcStudy.studyUID),
+        }),
+      }
+    );
+    expect(code).toBe(0);
+    expect(stored).toEqual(["1.2.3"]);
+    expect(out).toMatch(/1 study retrieved/);
+  });
+
+  test("a server that does not offer authorization_code stops before the browser opens", async () => {
+    mockGlobalFetch([
+      [
+        "/.well-known/smart-configuration",
+        jsonResponse({
+          ...CONFIG,
+          grant_types_supported: ["client_credentials"],
+        }),
+      ],
+    ]);
+    let opened = false;
+    const { code, err } = await run(
+      { "fhir-url": CLINICAL, "client-id": "app", "dry-run": true },
+      {
+        openBrowser: () => {
+          opened = true;
+        },
+      }
+    );
+    expect(code).toBe(1);
+    expect(opened).toBe(false);
+    expect(err).toMatch(/authorization_code.*grant_types_supported/s);
   });
 });

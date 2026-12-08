@@ -14,8 +14,11 @@ import { spawn } from "node:child_process";
 import { DicomAccess } from "../access/DicomAccess.js";
 import {
   fetchSmartConfiguration,
-  findImagingEndpoint,
+  findImagingEndpoints,
+  stripTrailingSlash,
+  supportsGrantType,
 } from "../smart/discovery.js";
+import { patientForEndpoint } from "../smart/patientContext.js";
 import {
   DEFAULT_REDIRECT_PORT,
   REDIRECT_PATH,
@@ -37,14 +40,16 @@ import {
 export const patientAccessUsage = `usage: dcmjs patient-access [options]
 
 Fetch a patient's imaging studies via SMART Imaging Access: discover the
-imaging endpoint from the clinical FHIR server, authorize (SMART App
-Launch with PKCE), search ImagingStudy for the patient, and retrieve each
-study over WADO-RS with the same Bearer token.
+imaging endpoints from the clinical FHIR server, authorize (SMART App
+Launch with PKCE), search ImagingStudy for the patient at each endpoint,
+and retrieve each study over WADO-RS with the same Bearer token.
 
     --fhir-url <base>       clinical FHIR base (SMART discovery + authorization)
-    --imaging-url <base>    imaging FHIR base (skips discovery)
-    --patient <id>          FHIR Patient id (default: the token's launch
-                            context patient)
+    --imaging-url <base>    imaging FHIR base (search only this one)
+    --patient <id|url>      FHIR Patient: an id at the server that owns
+                            the imaging endpoint's Patient records, or an
+                            absolute Patient URL (default: the Patient
+                            the token names for each endpoint)
     --token <bearer>        use this access token and skip authorization
     --client-id <id>        OAuth client id for SMART App Launch
     --redirect-port <n>     loopback port for the redirect URI
@@ -56,6 +61,8 @@ study over WADO-RS with the same Bearer token.
     --last-updated <date>   only studies updated since this instant
                             (FHIR _lastUpdated; bare dates mean gt<date>)
     --study-uid <uid>       only the study with this StudyInstanceUID
+    --accession <value>     only studies with this accession number
+                            (<value>, or <system>|<value> for one issuer)
     -o, --output <dir>      destination directory (required unless --dry-run)
     --format <fmt>          part10 | dicomweb (default: dicomweb, the
                             Static-DICOMweb tree)
@@ -197,7 +204,7 @@ function validateFlags(values) {
   return { format, port };
 }
 
-/** The interactive App Launch leg; returns {token, patient}. */
+/** The interactive App Launch leg; returns {token, tokenResponse}. */
 async function authorize({
   values,
   config,
@@ -216,6 +223,14 @@ async function authorize({
         `authorization_endpoint/token_endpoint — App Launch cannot run ` +
         `against it; use a SMART-enabled --fhir-url, or skip ` +
         `authorization with --token <bearer>`
+    );
+  }
+  if (supportsGrantType(config, "authorization_code") === false) {
+    throw new Error(
+      `the SMART configuration at ${fhirUrl} does not list ` +
+        `authorization_code in grant_types_supported — this server does ` +
+        `not offer SMART App Launch; use a --token obtained another way ` +
+        `(e.g. SMART Backend Services)`
     );
   }
   // The code, the PKCE verifier, and the token travel to these addresses.
@@ -259,15 +274,31 @@ async function authorize({
     codeVerifier,
     fetchFn,
   });
-  const patient = values.patient || token.patient;
-  if (!patient) {
-    throw new Error(
-      `the token response carried no patient launch context — the ` +
-        `ImagingStudy search has no one to search for; add --patient ` +
-        `<id>, or request a patient-context scope (e.g. launch/patient)`
-    );
+  return { token: token.access_token, tokenResponse: token };
+}
+
+/**
+ * The imaging endpoints of this run: the one --imaging-url names, or all
+ * that discovery advertises. --imaging-url takes its Patient namespace
+ * from discovery when the server is listed there, else it is not known.
+ */
+function imagingEndpoints(values, config, fhirUrl) {
+  const discovered = config ? findImagingEndpoints(config, fhirUrl) : [];
+  if (!values["imaging-url"]) {
+    return discovered;
   }
-  return { token: token.access_token, patient };
+  const url = stripTrailingSlash(values["imaging-url"]);
+  return [
+    discovered.find((endpoint) => endpoint.url === url) ?? {
+      url,
+      patientReferenceBase: null,
+    },
+  ];
+}
+
+/** `ACC-1`, or `ACC-1, ACC-2`, for the study listing. */
+function accessionLabel(accessions) {
+  return accessions.map((accession) => accession.value).join(", ");
 }
 
 export async function runPatientAccess({
@@ -294,15 +325,14 @@ export async function runPatientAccess({
   try {
     const fhirUrl = values["fhir-url"];
 
-    // 1. Discovery — needed for the imaging endpoint (unless --imaging-url)
+    // 1. Discovery — needed for the imaging endpoints (unless --imaging-url)
     //    and for the authorization endpoints (unless --token).
     let config;
     if (fhirUrl && (!values["imaging-url"] || !values.token)) {
       config = await fetchSmartConfiguration(fhirUrl, { fetchFn });
     }
-    const imagingBase =
-      values["imaging-url"] || findImagingEndpoint(config, fhirUrl);
-    if (!imagingBase) {
+    const endpoints = imagingEndpoints(values, config, fhirUrl);
+    if (endpoints.length === 0) {
       stderr(
         `patient-access: ${fhirUrl} advertises no smart-imaging-access ` +
           `endpoint (neither top-level capabilities nor ` +
@@ -312,16 +342,18 @@ export async function runPatientAccess({
       return 1;
     }
     if (!values["imaging-url"]) {
-      // The search sends the token to the discovered server, so the
+      // The search sends the token to the discovered servers, so each
       // server-supplied address gets the same https gate as Endpoints.
-      assertSecureAddress(imagingBase, "discovered imaging server");
+      for (const endpoint of endpoints) {
+        assertSecureAddress(endpoint.url, "discovered imaging server");
+      }
     }
 
     // 2. Authorization — skipped entirely with --token.
     let token = values.token;
-    let patient = values.patient;
+    let tokenResponse;
     if (!token) {
-      ({ token, patient } = await authorize({
+      ({ token, tokenResponse } = await authorize({
         values,
         config,
         fhirUrl,
@@ -334,26 +366,112 @@ export async function runPatientAccess({
       }));
     }
 
-    // 3. Find studies (+ their WADO-RS Endpoints) at the imaging endpoint.
-    let { studies, url } = await searchImagingStudies({
-      imagingBase,
-      token,
-      patient,
-      lastUpdated: values["last-updated"],
-      studyUid: values["study-uid"],
-      fetchFn,
-    });
+    // 3. Find studies (+ their WADO-RS Endpoints) at each imaging
+    //    endpoint, with the Patient of that endpoint. A study that two
+    //    endpoints both return is kept once.
+    let studies = [];
+    const searched = [];
+    const skipped = [];
+    const seen = new Set();
+    // A bare --patient id is an id at one server. When the endpoints
+    // keep their Patient records at different servers, it is used only
+    // where the records are those of --fhir-url.
+    const namespaces = new Set(endpoints.map((e) => e.patientReferenceBase));
+    const bareExplicitPatient =
+      values.patient && !/^[a-z][a-z0-9+.-]*:/i.test(values.patient);
+    const explicitNamespace =
+      bareExplicitPatient && namespaces.size > 1 && fhirUrl
+        ? stripTrailingSlash(fhirUrl)
+        : undefined;
+    for (const endpoint of endpoints) {
+      let patient;
+      let verified;
+      try {
+        if (
+          explicitNamespace &&
+          endpoint.patientReferenceBase !== explicitNamespace
+        ) {
+          throw new Error(
+            `${endpoint.url} keeps its own Patient records ` +
+              `(${endpoint.patientReferenceBase}), so the --patient id ` +
+              `"${values.patient}" of ${explicitNamespace} does not name ` +
+              `anyone there; search it with --imaging-url ${endpoint.url} ` +
+              `and that server's --patient id`
+          );
+        }
+        ({ patient, verified } = patientForEndpoint({
+          endpoint,
+          explicitPatient: values.patient,
+          token: tokenResponse,
+          authorizedBase: fhirUrl,
+        }));
+      } catch (err) {
+        skipped.push(err.message);
+        continue;
+      }
+      let result;
+      try {
+        result = await searchImagingStudies({
+          imagingBase: endpoint.url,
+          token,
+          patient,
+          lastUpdated: values["last-updated"],
+          studyUid: values["study-uid"],
+          accession: values.accession,
+          fetchFn,
+        });
+      } catch (err) {
+        if (verified || err.status !== 403) {
+          throw err;
+        }
+        // The launch id was only a guess at this server, and it said no.
+        skipped.push(
+          `${endpoint.url} refused the launch patient "${patient}" ` +
+            `(HTTP 403), and the token response names no Patient for that ` +
+            `server; if the person has another id there, search it with ` +
+            `--imaging-url ${endpoint.url} and --patient <id>`
+        );
+        continue;
+      }
+      searched.push({ endpoint, patient, url: result.url });
+      for (const outcome of result.outcomes) {
+        stderr(
+          `patient-access: warning: ${endpoint.url} reported ` +
+            `${outcome.code ?? outcome.severity}` +
+            `${outcome.text ? ` — ${outcome.text}` : ""}` +
+            `${outcome.code === "incomplete" ? " (the study list may be incomplete)" : ""}`
+        );
+      }
+      for (const study of result.studies) {
+        if (!seen.has(study.studyInstanceUID)) {
+          seen.add(study.studyInstanceUID);
+          studies.push(study);
+        }
+      }
+    }
+    if (searched.length === 0) {
+      // No endpoint had a Patient to search for: every reason is an error.
+      throw new Error(skipped.join("; "));
+    }
+    for (const reason of skipped) {
+      stderr(`patient-access: warning: skipped an imaging endpoint: ${reason}`);
+    }
     if (values["study-uid"]) {
       // Servers may ignore the identifier search parameter (the Argonaut
       // reference server does), so the narrowing is enforced here too.
       const want = values["study-uid"].replace(/^urn:oid:/, "");
       studies = studies.filter((s) => s.studyInstanceUID === want);
     }
+    const patientLabel = [...new Set(searched.map((s) => s.patient))].join(
+      ", "
+    );
+    const serverLabel = searched.map((s) => s.endpoint.url).join(", ");
     if (studies.length === 0) {
       stdout(
-        `patient-access: 0 studies for patient ${patient} (${url}) — ` +
+        `patient-access: 0 studies for patient ${patientLabel} ` +
+          `(${searched.map((s) => s.url).join(", ")}) — ` +
           `nothing to retrieve; check --patient, or loosen ` +
-          `--last-updated/--study-uid`
+          `--last-updated/--study-uid/--accession`
       );
       return 0;
     }
@@ -361,14 +479,33 @@ export async function runPatientAccess({
     stdout(
       `patient-access: ${studies.length} ` +
         `${studies.length === 1 ? "study" : "studies"} for patient ` +
-        `${patient} at ${imagingBase}`
+        `${patientLabel} at ${serverLabel}`
     );
-    for (const { study, studyInstanceUID, wadoBase } of studies) {
+    // A study is retrieved from its study-level WADO-RS Endpoint. Another
+    // Endpoint type (a viewer, QIDO-RS) is not a retrieval target, and a
+    // study can have none: metadata only, or not retrievable yet.
+    const retrievable = [];
+    for (const entry of studies) {
+      const { study, studyInstanceUID, wadoBase, accessions } = entry;
       const description = study.description || study.modality?.[0]?.code || "";
+      const accession = accessionLabel(accessions);
+      let where;
+      if (study.status === "entered-in-error") {
+        where = "not retrievable (entered in error)";
+      } else if (wadoBase) {
+        where = `endpoint=${wadoBase}`;
+        retrievable.push(entry);
+      } else if (entry.seriesWadoBases.size > 0) {
+        where =
+          "not retrieved (WADO-RS endpoints at series level only, " +
+          "which this command does not retrieve yet)";
+      } else {
+        where = "not retrievable (no WADO-RS endpoint)";
+      }
       stdout(
         `  ${studyInstanceUID}` +
-          `${description ? `  [${description}]` : ""}  ` +
-          `endpoint=${wadoBase}`
+          `${description ? `  [${description}]` : ""}` +
+          `${accession ? `  accession=${accession}` : ""}  ${where}`
       );
     }
     if (values["dry-run"]) {
@@ -378,19 +515,27 @@ export async function runPatientAccess({
       );
       return 0;
     }
+    if (retrievable.length === 0) {
+      stdout(
+        `patient-access: none of the ${studies.length} ` +
+          `${studies.length === 1 ? "study" : "studies"} can be ` +
+          `retrieved — nothing was written`
+      );
+      return 0;
+    }
 
     // 4. Retrieve each study over WADO-RS with the same Bearer token —
     //    but first gate every Endpoint address, before anything is
     //    written or any token is sent.
     const trustedOrigins = new Set();
-    for (const base of [imagingBase, fhirUrl]) {
+    for (const base of [...searched.map((s) => s.endpoint.url), fhirUrl]) {
       try {
         trustedOrigins.add(new URL(base).origin);
       } catch {
         // absent or non-URL base; the other one carries the trust
       }
     }
-    for (const { wadoBase } of studies) {
+    for (const { wadoBase } of retrievable) {
       assertEndpointAllowed(wadoBase, {
         trustedOrigins,
         allowCrossOrigin: Boolean(values["allow-cross-origin-endpoints"]),
@@ -402,7 +547,7 @@ export async function runPatientAccess({
       isDestination: true,
     });
     const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-    for (const { studyInstanceUID, wadoBase } of studies) {
+    for (const { studyInstanceUID, wadoBase } of retrievable) {
       const source = await createAccess(wadoBase, { headers });
       const srcStudy = await source.queryStudy(studyInstanceUID);
       await destination.store(srcStudy, { ...FORMATS[flags.format]() });
@@ -430,8 +575,8 @@ export async function runPatientAccess({
       }
     }
     stdout(
-      `patient-access: ${studies.length} ` +
-        `${studies.length === 1 ? "study" : "studies"} retrieved to ` +
+      `patient-access: ${retrievable.length} ` +
+        `${retrievable.length === 1 ? "study" : "studies"} retrieved to ` +
         `${values.output} (${flags.format})`
     );
     return 0;

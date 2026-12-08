@@ -196,6 +196,7 @@ const COMMANDS = {
       scope: { type: "string" },
       "last-updated": { type: "string" },
       "study-uid": { type: "string" },
+      accession: { type: "string" },
       output: { type: "string", short: "o" },
       format: { type: "string" },
       fhir: { type: "boolean", default: false },

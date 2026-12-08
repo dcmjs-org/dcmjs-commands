@@ -53,22 +53,58 @@ export async function fetchSmartConfiguration(baseUrl, { fetchFn } = {}) {
 }
 
 /**
- * Find the imaging FHIR endpoint a SMART configuration advertises.
- * @returns {string|null} the imaging base URL, or null when the server
- *   advertises no smart-imaging-access capability (caller falls back to an
- *   explicit --imaging-url).
+ * Every imaging FHIR endpoint a SMART configuration advertises, each with
+ * the FHIR base that owns its Patient resources. A deployment can list
+ * several (separate archives, or a RIS beside a PACS). The Patient
+ * namespace is `patient_reference_base`, and the endpoint's own base when
+ * that is omitted: an imaging server can refer to the Patient records of
+ * the clinical server instead of holding its own.
+ * @returns {Array<{url: string, patientReferenceBase: string}>} in the
+ *   order advertised; empty when the server advertises none
  */
-export function findImagingEndpoint(config, baseUrl) {
+export function findImagingEndpoints(config, baseUrl) {
+  const endpoints = new Map();
+  const add = (url, patientReferenceBase) => {
+    const key = stripTrailingSlash(url);
+    if (!endpoints.has(key)) {
+      endpoints.set(key, {
+        url: key,
+        patientReferenceBase: stripTrailingSlash(patientReferenceBase || key),
+      });
+    }
+  };
   for (const endpoint of config?.associated_endpoints ?? []) {
     if (
       endpoint?.url &&
       endpoint.capabilities?.includes(SMART_IMAGING_CAPABILITY)
     ) {
-      return stripTrailingSlash(endpoint.url);
+      add(endpoint.url, endpoint.patient_reference_base);
     }
   }
   if (config?.capabilities?.includes(SMART_IMAGING_CAPABILITY)) {
-    return stripTrailingSlash(baseUrl);
+    add(baseUrl, config.patient_reference_base);
   }
-  return null;
+  return [...endpoints.values()];
+}
+
+/**
+ * The first imaging FHIR endpoint a SMART configuration advertises.
+ * @returns {string|null} the imaging base URL, or null when the server
+ *   advertises no smart-imaging-access capability (caller falls back to an
+ *   explicit --imaging-url).
+ */
+export function findImagingEndpoint(config, baseUrl) {
+  return findImagingEndpoints(config, baseUrl)[0]?.url ?? null;
+}
+
+/**
+ * Whether the server lists `grantType` in `grant_types_supported`
+ * (`authorization_code` for App Launch, `client_credentials` for Backend
+ * Services).
+ * @returns {boolean|undefined} undefined when the server does not list
+ *   its grant types
+ */
+export function supportsGrantType(config, grantType) {
+  const grants = config?.grant_types_supported;
+  return Array.isArray(grants) ? grants.includes(grantType) : undefined;
 }
