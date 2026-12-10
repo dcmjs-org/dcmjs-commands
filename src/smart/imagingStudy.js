@@ -19,6 +19,7 @@ const CONNECTION_TYPE_SYSTEM =
   "http://terminology.hl7.org/CodeSystem/endpoint-connection-type";
 const WADO_RS_CONNECTION_CODE = "dicom-wado-rs";
 const DICOM_UID_SYSTEM = "urn:dicom:uid";
+const ACCESSION_TYPE_SYSTEM = "http://terminology.hl7.org/CodeSystem/v2-0203";
 const ACCESSION_TYPE_CODE = "ACSN";
 
 /** `_lastUpdated` takes a FHIR search prefix; a bare date means "since". */
@@ -78,8 +79,10 @@ export function extractStudyInstanceUID(study) {
 
 /**
  * The accession numbers of an ImagingStudy: the identifiers whose type
- * has the code ACSN. A study can have several, and `system` (the issuer)
- * is present only when the server knows it.
+ * has the code ACSN of the HL7 v2-0203 code system (the guide's
+ * `identifier[accession]`). A coding with no system counts too; ACSN of
+ * another code system does not. A study can have several, and `system`
+ * (the issuer) is present only when the server knows it.
  * @returns {Array<{system: string|undefined, value: string}>}
  */
 export function extractAccessions(study) {
@@ -87,9 +90,35 @@ export function extractAccessions(study) {
     .filter(
       (id) =>
         id?.value &&
-        (id.type?.coding ?? []).some((c) => c?.code === ACCESSION_TYPE_CODE)
+        (id.type?.coding ?? []).some(
+          (c) =>
+            c?.code === ACCESSION_TYPE_CODE &&
+            (!c.system || c.system === ACCESSION_TYPE_SYSTEM)
+        )
     )
     .map(({ system, value }) => ({ system, value }));
+}
+
+/**
+ * Whether an ImagingStudy has the identifier of an `identifier` search
+ * token: `<value>` (any system), `<system>|<value>`, or `|<value>` (an
+ * identifier with no system). It looks at the identifiers of the study
+ * and of the orders it is based on, whatever their type: a server may
+ * match an accession number it keeps in either place.
+ */
+export function matchesIdentifier(study, token) {
+  const bar = token.indexOf("|");
+  const system = bar < 0 ? undefined : token.slice(0, bar);
+  const value = bar < 0 ? token : token.slice(bar + 1);
+  const identifiers = [
+    ...(study?.identifier ?? []),
+    ...(study?.basedOn ?? []).map((reference) => reference?.identifier),
+  ];
+  return identifiers.some(
+    (id) =>
+      id?.value === value &&
+      (system === undefined || (id.system ?? "") === system)
+  );
 }
 
 function endpointFromBundle(bundle, reference) {

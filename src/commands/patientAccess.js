@@ -31,11 +31,15 @@ import {
   buildAuthorizationUrl,
   exchangeCodeForToken,
   generatePkce,
+  imagingAccessGranted,
   generateState,
   promptForCode,
   runLoopbackListener,
 } from "../smart/appLaunch.js";
-import { searchImagingStudies } from "../smart/imagingStudy.js";
+import {
+  matchesIdentifier,
+  searchImagingStudies,
+} from "../smart/imagingStudy.js";
 import { downloadStudy, retrievalPlan } from "../smart/retrieve.js";
 import {
   acceptFor,
@@ -68,7 +72,8 @@ and retrieve each study over WADO-RS with the same Bearer token.
                             http://127.0.0.1:<n>${REDIRECT_PATH})
     --paste-code            paste the authorization code by hand instead
                             of listening on the loopback
-    --scope <scope>         OAuth scope (default: patient/ImagingStudy.rs)
+    --scope <scope>         OAuth scope (default: launch/patient
+                            patient/ImagingStudy.rs)
     --last-updated <date>   only studies updated since this instant
                             (FHIR _lastUpdated; bare dates mean gt<date>)
     --study-uid <uid>       only the study with this StudyInstanceUID
@@ -95,6 +100,9 @@ and retrieve each study over WADO-RS with the same Bearer token.
                             different origin than the discovered servers
                             (the access token is sent there; off by default)
 `;
+
+/** The patient picked at sign-in, and search and read of ImagingStudy. */
+const DEFAULT_SCOPE = "launch/patient patient/ImagingStudy.rs";
 
 const FORMATS = {
   dicomweb: () => DicomAccess.DICOMWEB_OPTIONS,
@@ -233,6 +241,7 @@ async function authorize({
   fhirUrl,
   port,
   stdout,
+  stderr,
   fetchFn,
   listen,
   prompt,
@@ -265,7 +274,7 @@ async function authorize({
     authorizationEndpoint: authorization_endpoint,
     clientId: values["client-id"],
     redirectUri,
-    scope: values.scope || "patient/ImagingStudy.rs",
+    scope: values.scope || DEFAULT_SCOPE,
     state,
     codeChallenge,
     aud: fhirUrl,
@@ -296,6 +305,22 @@ async function authorize({
     codeVerifier,
     fetchFn,
   });
+  // The scopes granted can be fewer than the scopes asked for.
+  const granted = imagingAccessGranted(token.scope);
+  if (granted && !(granted.search && granted.read)) {
+    const missing = !granted.search
+      ? granted.read
+        ? "search of ImagingStudy: the search can be refused"
+        : "search or read of ImagingStudy: the search can be refused"
+      : "read of ImagingStudy: the search can work and the WADO-RS " +
+        "retrieval be refused";
+    stderr(
+      `patient-access: warning: the server granted the scope ` +
+        `"${token.scope}", which does not include ${missing}; approve ` +
+        `the imaging permission at sign-in, or ask for another with ` +
+        `--scope (e.g. "${DEFAULT_SCOPE}")`
+    );
+  }
   return { token: token.access_token, tokenResponse: token };
 }
 
@@ -430,6 +455,7 @@ export async function runPatientAccess({
         fhirUrl,
         port: flags.port,
         stdout,
+        stderr,
         fetchFn,
         listen,
         prompt,
@@ -539,6 +565,13 @@ export async function runPatientAccess({
       // reference server does), so the narrowing is enforced here too.
       const want = values["study-uid"].replace(/^urn:oid:/, "");
       studies = studies.filter((s) => s.studyInstanceUID === want);
+    }
+    if (values.accession) {
+      // The same for an accession number. It is looked for among all the
+      // identifiers of the study and its orders, as a server may do.
+      studies = studies.filter((s) =>
+        matchesIdentifier(s.study, values.accession)
+      );
     }
     const patientLabel = [...new Set(searched.map((s) => s.patient))].join(
       ", "

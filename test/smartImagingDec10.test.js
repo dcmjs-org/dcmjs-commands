@@ -11,9 +11,11 @@ import {
   supportsGrantType,
 } from "../src/smart/discovery.js";
 import { patientForEndpoint } from "../src/smart/patientContext.js";
+import { imagingAccessGranted } from "../src/smart/appLaunch.js";
 import {
   buildImagingStudyQuery,
   extractAccessions,
+  matchesIdentifier,
   extractStudyInstanceUID,
   findWadoEndpoint,
   searchImagingStudies,
@@ -107,6 +109,47 @@ describe("supportsGrantType", () => {
 
   test("undefined when the server does not list them", () => {
     expect(supportsGrantType({}, "authorization_code")).toBeUndefined();
+  });
+});
+
+describe("imagingAccessGranted (the scope of the token response)", () => {
+  test("search and read of ImagingStudy, in SMART 2 and SMART 1 scopes", () => {
+    for (const scope of [
+      "launch/patient patient/ImagingStudy.rs",
+      "patient/ImagingStudy.read",
+      "patient/*.rs offline_access",
+      "patient/*.read",
+      "patient/*.*",
+      "user/ImagingStudy.cruds",
+      "system/ImagingStudy.rs",
+      "patient/ImagingStudy.r patient/ImagingStudy.s",
+      "patient/ImagingStudy.rs?modality=CT",
+    ]) {
+      expect(imagingAccessGranted(scope)).toEqual({ search: true, read: true });
+    }
+  });
+
+  test("search without read, read without search, or neither", () => {
+    expect(imagingAccessGranted("patient/ImagingStudy.s")).toEqual({
+      search: true,
+      read: false,
+    });
+    expect(imagingAccessGranted("patient/ImagingStudy.r")).toEqual({
+      search: false,
+      read: true,
+    });
+    expect(
+      imagingAccessGranted("launch/patient patient/Observation.rs openid")
+    ).toEqual({ search: false, read: false });
+    expect(imagingAccessGranted("patient/ImagingStudy.write")).toEqual({
+      search: false,
+      read: false,
+    });
+  });
+
+  test("undefined when the token response states no scope", () => {
+    expect(imagingAccessGranted(undefined)).toBeUndefined();
+    expect(imagingAccessGranted("")).toBeUndefined();
   });
 });
 
@@ -314,6 +357,76 @@ describe("study identifiers (dec-10)", () => {
       { system: "http://ris.example.org/acc", value: "ACC-1" },
       { system: undefined, value: "ACC-2" },
     ]);
+  });
+});
+
+describe("accession numbers (dec-10 identifier[accession])", () => {
+  const V2 = "http://terminology.hl7.org/CodeSystem/v2-0203";
+  const type = (...coding) => ({ coding });
+
+  test("ACSN counts in the v2-0203 code system, or with no system", () => {
+    expect(
+      extractAccessions({
+        identifier: [
+          { type: type({ system: V2, code: "ACSN" }), value: "A" },
+          { type: type({ code: "ACSN" }), value: "B" },
+          // dual-coded, as IHE MADO does
+          {
+            type: type(
+              {
+                system: "http://dicom.nema.org/resources/ontology/DCM",
+                code: "121022",
+              },
+              { system: V2, code: "ACSN" }
+            ),
+            value: "C",
+          },
+          {
+            type: type({ system: "http://example.org/codes", code: "ACSN" }),
+            value: "D",
+          },
+          { type: type({ system: V2, code: "MR" }), value: "E" },
+        ],
+      }).map((a) => a.value)
+    ).toEqual(["A", "B", "C"]);
+  });
+
+  const study = {
+    identifier: [
+      { system: "urn:dicom:uid", value: "urn:oid:1.2.3" },
+      {
+        type: type({ system: V2, code: "ACSN" }),
+        system: "http://ris.example.org/acc",
+        value: "ACC-1",
+      },
+      { value: "LOCAL-7" },
+    ],
+    basedOn: [
+      {
+        type: "ServiceRequest",
+        identifier: { system: "http://ris.example.org/acc", value: "ACC-9" },
+      },
+    ],
+  };
+
+  test("a value matches an identifier of the study with that value", () => {
+    expect(matchesIdentifier(study, "ACC-1")).toBe(true);
+    // a server may match other study identifiers, and the order's
+    expect(matchesIdentifier(study, "LOCAL-7")).toBe(true);
+    expect(matchesIdentifier(study, "ACC-9")).toBe(true);
+    expect(matchesIdentifier(study, "ACC-2")).toBe(false);
+    expect(matchesIdentifier(study, "acc-1")).toBe(false);
+  });
+
+  test("system|value needs both, and |value an identifier with no system", () => {
+    expect(matchesIdentifier(study, "http://ris.example.org/acc|ACC-1")).toBe(
+      true
+    );
+    expect(matchesIdentifier(study, "http://other.example.org|ACC-1")).toBe(
+      false
+    );
+    expect(matchesIdentifier(study, "|LOCAL-7")).toBe(true);
+    expect(matchesIdentifier(study, "|ACC-1")).toBe(false);
   });
 });
 

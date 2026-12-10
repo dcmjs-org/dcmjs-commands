@@ -280,3 +280,33 @@ export async function exchangeCodeForToken({
   }
   return token;
 }
+
+/**
+ * What a granted scope string allows on ImagingStudy. The token response
+ * states the scopes that were granted, and they can be fewer than the
+ * ones asked for. Search needs `s`; reading, which also covers WADO-RS
+ * retrieval, needs `r`. SMART 1 `.read` and `.*` give both.
+ * @param {string} [scope] - the `scope` of the token response
+ * @returns {{search: boolean, read: boolean}|undefined} undefined when
+ *   the response states no scope
+ */
+export function imagingAccessGranted(scope) {
+  if (!scope) {
+    return undefined;
+  }
+  const granted = { search: false, read: false };
+  for (const item of scope.split(/\s+/)) {
+    const match =
+      /^(?:patient|user|system)\/(?:ImagingStudy|\*)\.([a-z*]+)(?:\?.*)?$/.exec(
+        item
+      );
+    if (!match) {
+      continue;
+    }
+    const all = match[1] === "read" || match[1] === "*";
+    const v2 = /^c?r?u?d?s?$/.test(match[1]);
+    granted.search ||= all || (v2 && match[1].includes("s"));
+    granted.read ||= all || (v2 && match[1].includes("r"));
+  }
+  return granted;
+}

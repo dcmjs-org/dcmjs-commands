@@ -801,8 +801,65 @@ describe("SMART Imaging Access dec-10 draft (several endpoints, Patient namespac
         }),
       }
     );
-    return { ...result, calls };
+    return { ...result, calls, authUrl };
   }
+
+  test("App Launch asks for the patient context and ImagingStudy by default", async () => {
+    const { authUrl } = await launch({ patient: "123" });
+    expect(authUrl.searchParams.get("scope")).toBe(
+      "launch/patient patient/ImagingStudy.rs"
+    );
+    const custom = await launch({ patient: "123" }, { scope: "patient/*.rs" });
+    expect(custom.authUrl.searchParams.get("scope")).toBe("patient/*.rs");
+  });
+
+  test("a granted scope that does not cover ImagingStudy is warned of", async () => {
+    const granted = (scope) =>
+      launch({
+        patient: "123",
+        scope,
+        authorization_details: [
+          { type: "smart_on_fhir", locations: [RIS], patient: "987" },
+        ],
+      });
+    expect(
+      (await granted("launch/patient patient/ImagingStudy.rs")).err
+    ).not.toMatch(/granted/);
+    expect((await granted(undefined)).err).not.toMatch(/granted/);
+    expect(
+      (await granted("launch/patient patient/ImagingStudy.s")).err
+    ).toMatch(
+      /granted the scope "launch\/patient patient\/ImagingStudy\.s".*not.*read.*retrieval.*--scope/s
+    );
+    expect((await granted("launch/patient openid")).err).toMatch(
+      /granted the scope "launch\/patient openid".*not.*search.*--scope/s
+    );
+  });
+
+  test("--accession narrows client-side when the server ignores identifier", async () => {
+    mockGlobalFetch(routes);
+    const hit = await run({
+      "imaging-url": RIS,
+      token: "tok",
+      patient: "987",
+      accession: "ACC-42",
+      "dry-run": true,
+    });
+    // RIS_BUNDLE answers with both its studies whatever the query says,
+    // and neither carries ACC-42
+    expect(hit.code).toBe(0);
+    expect(hit.out).toMatch(/0 studies/);
+    mockGlobalFetch(routes);
+    const facade = await run({
+      "imaging-url": FACADE,
+      token: "tok",
+      patient: `${CLINICAL}/Patient/123`,
+      accession: "ACC-42",
+      "dry-run": true,
+    });
+    expect(facade.out).toMatch(/1 study/);
+    expect(facade.out).toMatch(/accession=ACC-42/);
+  });
 
   test("each endpoint is searched with the Patient the grant names for it", async () => {
     const { code, out, err, calls } = await launch({
