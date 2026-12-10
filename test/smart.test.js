@@ -263,15 +263,15 @@ describe("buildImagingStudyQuery", () => {
     ).toBe("ge2026-01-01");
   });
 
-  test("--study-uid becomes identifier=urn:oid:<uid> (idempotently)", () => {
+  test("--study-uid becomes identifier=urn:dicom:uid|urn:oid:<uid> (idempotently)", () => {
     expect(
       queryParams({ patient: "p1", studyUid: "1.2.3" }).get("identifier")
-    ).toBe("urn:oid:1.2.3");
+    ).toBe("urn:dicom:uid|urn:oid:1.2.3");
     expect(
       queryParams({ patient: "p1", studyUid: "urn:oid:1.2.3" }).get(
         "identifier"
       )
-    ).toBe("urn:oid:1.2.3");
+    ).toBe("urn:dicom:uid|urn:oid:1.2.3");
   });
 
   test("all narrowers combine", () => {
@@ -282,7 +282,7 @@ describe("buildImagingStudyQuery", () => {
     });
     expect(p.get("patient")).toBe("p1");
     expect(p.get("_lastUpdated")).toBe("gt2026-01-01");
-    expect(p.get("identifier")).toBe("urn:oid:1.2.3");
+    expect(p.get("identifier")).toBe("urn:dicom:uid|urn:oid:1.2.3");
     expect(p.get("_include")).toBe("ImagingStudy:endpoint");
   });
 });
@@ -299,7 +299,7 @@ describe("extractStudyInstanceUID", () => {
     ).toBe("1.2.3.4");
   });
 
-  test("falls back to any identifier value", () => {
+  test("falls back to a urn:oid: value that has no system", () => {
     expect(
       extractStudyInstanceUID({
         identifier: [{ value: "urn:oid:5.6.7" }],

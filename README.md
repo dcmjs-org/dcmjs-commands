@@ -295,25 +295,54 @@ Expect long runs on large slides: a 229079 x 98511 JPEG slide (5 levels,
 ### patient-access
 
 Retrieve a patient's imaging per the [Argonaut SMART Imaging Access
-IG](https://build.fhir.org/ig/argonautproject/smart-imaging/): SMART
-configuration discovery, App Launch (PKCE) authorization, an
-`ImagingStudy?patient=…&_include=ImagingStudy:endpoint` search, Endpoint
-resolution, and WADO-RS retrieval with the same Bearer token.
+IG](https://build.fhir.org/ig/argonautproject/smart-imaging/) (the
+December 2026 draft): SMART configuration discovery of one or more
+imaging servers, App Launch (PKCE) authorization, an
+`ImagingStudy?patient=…&_include=ImagingStudy:endpoint` search at each,
+Endpoint resolution, and WADO-RS retrieval of each released series with
+the same Bearer token. Each instance comes as the server stores it,
+unless `--transfer-syntax` names another transfer syntax.
 
 ```bash
-# list what is available (no download), against the Argonaut reference stack
-dcmjs patient-access --imaging-url https://imaging.argo.run/open/fhir \
-  --patient <fhir-patient-id> --token open --dry-run
+# list what is available (no download)
+dcmjs patient-access --fhir-url <clinical-fhir-base> \
+  --patient <fhir-patient-id> --token <bearer> --dry-run
 
 # pull one study as Part 10 files
 dcmjs patient-access --imaging-url <imaging-fhir-base> --patient <id> \
   --token <bearer> --study-uid <StudyInstanceUID> -o ./out --format part10
 
 # interactive SMART App Launch (opens a loopback listener, prints the
-# authorization URL; --paste-code if the loopback cannot be reached)
+# authorization URL; --paste-code if the loopback cannot be reached).
+# The scope defaults to "launch/patient patient/ImagingStudy.rs".
 dcmjs patient-access --fhir-url <clinical-fhir-base> --client-id <id> \
-  --patient <id> -o ./out
+  -o ./out
+
+# one study by accession number
+dcmjs patient-access --fhir-url <clinical-fhir-base> --client-id <id> \
+  --accession <accession-number> -o ./out
+
+# losslessly compressed where the server can, else uncompressed
+dcmjs patient-access --fhir-url <clinical-fhir-base> --client-id <id> \
+  --transfer-syntax lossless -o ./out
 ```
+
+`--transfer-syntax` sets the WADO-RS `Accept` header:
+
+| Value | The server is asked for |
+|---|---|
+| `as-stored` (default) | each instance as it holds it (`transfer-syntax=*`); nothing is re-encoded |
+| `lossless` | JPEG 2000 Lossless, then JPEG-LS Lossless, then JPEG Lossless SV1, then Explicit VR Little Endian |
+| `uncompressed` | Explicit VR Little Endian |
+| `<uid>[,<uid>…]` | these transfer syntax UIDs, most wanted first; `*` in the list means any |
+
+An instance that the server cannot send in the syntaxes asked for is
+asked for once more as stored, and a warning names how many came that
+way.
+
+The token response must say which Patient the grant covers at each
+imaging server. A launch patient id is never sent to a server that keeps
+its own Patient records; the command stops and says to pass `--patient`.
 
 See the `patient-access` section of [EXAMPLES.md](EXAMPLES.md) for a real
 transcript against the reference server, and `dcmjs patient-access --help`

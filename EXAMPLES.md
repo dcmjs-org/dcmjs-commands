@@ -769,21 +769,34 @@ dicomwebjs part10 ./local-cache -S 1.2.840.113619.2.5.1762583153... -d ./exporte
 ## `dcmjs patient-access` — SMART Imaging Access
 
 The [SMART Imaging Access IG](https://build.fhir.org/ig/argonautproject/smart-imaging/)
-flow end to end: discover the imaging endpoint from the clinical FHIR
-server's `/.well-known/smart-configuration`, authorize via SMART App
-Launch (public client + PKCE, loopback redirect on
-`http://127.0.0.1:<port>/callback`), search
-`ImagingStudy?patient=...&_include=ImagingStudy:endpoint`, resolve each
-study's WADO-RS `Endpoint.address`, and retrieve with the same Bearer
-token — into a Static-DICOMweb tree (default) or Part 10 files
-(`--format part10`).
+flow end to end. The command follows the December 2026 draft of the guide
+(branch dec-10: [Core Workflow](https://build.fhir.org/ig/argonautproject/smart-imaging/branches/dec-10/en/specification.html)
+and [Multiple Endpoints and Cross-Server Linkage](https://build.fhir.org/ig/argonautproject/smart-imaging/branches/dec-10/en/multi-endpoint.html));
+the guide is not final, so details can still change.
+
+1. **Discover.** Read `/.well-known/smart-configuration` at the clinical
+   FHIR server. It names the authorization server and every imaging FHIR
+   server (the `smart-imaging-access` capability). There can be several.
+2. **Authorize.** SMART App Launch: public client, PKCE, loopback redirect
+   on `http://127.0.0.1:<port>/callback`. The scope is
+   `launch/patient patient/ImagingStudy.rs` unless `--scope` gives
+   another. The token response states the scopes that were granted; if
+   they do not cover search and read of ImagingStudy, a warning says so.
+3. **Find studies.** Search
+   `ImagingStudy?patient=...&_include=ImagingStudy:endpoint` at each
+   imaging server. Each study says where its images are (a WADO-RS
+   `Endpoint`) and which series and instances were released.
+4. **Retrieve.** Ask the WADO-RS endpoint for each released series with
+   the same token, as the server stores it or in the transfer syntaxes of
+   `--transfer-syntax`. Write a Static-DICOMweb tree (default) or Part 10
+   files (`--format part10`).
 
 ```bash
 # See what's there before downloading anything: --dry-run lists studies
 # and their resolved WADO-RS endpoints. --token skips authorization —
 # for pre-authorized tokens, open test servers, or scripted flows.
 dcmjs patient-access \
-  --fhir-url https://imaging.example/fhir \
+  --fhir-url https://ehr.example/fhir \
   --token "$ACCESS_TOKEN" --patient pat123 \
   --dry-run
 
@@ -795,59 +808,170 @@ dcmjs patient-access \
   --fhir-url https://ehr.example/fhir \
   --client-id my-registered-client --redirect-port 8765 \
   --output ./patient-studies --format part10
+
+# One study by its accession number (or <system>|<value> for one issuer)
+dcmjs patient-access --fhir-url https://ehr.example/fhir \
+  --client-id my-registered-client --accession ACC-2026-0042 -o ./one-study
+
+# Losslessly compressed where the server can, else uncompressed
+dcmjs patient-access --fhir-url https://ehr.example/fhir \
+  --client-id my-registered-client --transfer-syntax lossless -o ./lossless
 ```
 
-A real transcript against the Argonaut reference stack's open
-(no-authorization) configuration at `https://imaging.argo.run/open/fhir`
-(run 2026-10-03, re-verified 2026-10-05; `--token dummy` because open
-mode ignores the Authorization header; NODE_TLS_REJECT_UNAUTHORIZED=0
-was needed because the server's TLS certificate expired on 2026-09-23 —
-drop it once the cert is renewed):
+### Which patient, at which server
+
+A FHIR id such as `123` means something only at the server that issued
+it. Two servers can both have a `Patient/123`, and they can be two
+people. The command never assumes they are the same:
+
+| The imaging server's Patient records | The token response | What the search sends |
+|---|---|---|
+| any | names the Patient for that server (`authorization_details`) | that Patient: an id, or a full URL |
+| are its own | lists the server in `authorization_details` with no patient | the top-level `patient` id |
+| are the clinical server's (`patient_reference_base` in discovery) | names no Patient for it | the launch Patient's URL at the clinical server, e.g. `https://ehr.example/fhir/Patient/123`, with a warning. If the server answers 403, it is skipped |
+| are its own, or discovery does not say | names no Patient for it | nothing. The server is skipped, and the message says to pass `--patient` |
+
+The guide says that clients do not equate ids across FHIR base URLs, so
+the last row sends no request. When no server is left to search, the
+command exits 1.
+
+`--patient` takes an id of the server that owns the Patient records, or a
+full Patient URL. To search one imaging server with its own id, name it:
+`--imaging-url <base> --patient <id at that server>`.
+
+### Which studies
+
+- `--study-uid <uid>` searches `identifier=urn:dicom:uid|urn:oid:<uid>`.
+- `--accession <value>` searches `identifier=<value>`;
+  `--accession "<system>|<value>"` asks for one issuer.
+- Both are applied again to what the server returns, because a server may
+  ignore the `identifier` parameter. The accession filter looks at every
+  identifier of the study and of the orders it is based on.
+- In the listing, `accession=` shows the identifiers typed `ACSN` in the
+  HL7 v2-0203 code system. One accession number can be on several
+  studies, and all of them are retrieved.
+
+### Which transfer syntax
+
+`--transfer-syntax` sets the `Accept` header of every WADO-RS request.
+The server chooses for each instance among the syntaxes the header lists.
+
+| Value | `Accept` (each range starts `multipart/related; type="application/dicom"; `) | Use it when |
+|---|---|---|
+| `as-stored` (default) | `transfer-syntax=*` | you want a copy of what the server holds; nothing is re-encoded |
+| `lossless` | `transfer-syntax=1.2.840.10008.1.2.4.90; q=1.0`, `…4.80; q=0.9`, `…4.70; q=0.8`, `…1.2.1; q=0.5` | your tools decode JPEG 2000 Lossless, JPEG-LS Lossless and JPEG Lossless, and you want smaller files |
+| `uncompressed` | `transfer-syntax=1.2.840.10008.1.2.1` | your tools decode no compressed syntax |
+| `<uid>[,<uid>…]` | one range per UID, `q=1.0`, `q=0.9`, … in the order given; `*` means any | you know which syntaxes you want |
+
+```bash
+# HTJ2K lossless if the server has it, else anything it stores
+dcmjs patient-access --fhir-url https://ehr.example/fhir \
+  --client-id my-registered-client \
+  --transfer-syntax "1.2.840.10008.1.2.4.201,*" -o ./out
+```
+
+- A server answers `406` when it cannot send an instance in any syntax
+  of the header. For a series, the command then asks for its instances
+  one by one. For an instance, it asks once more as stored
+  (`transfer-syntax=*`). A warning says how many instances came that
+  way; they are not in a syntax you asked for.
+- A server adds lossy compression only when the header names a lossy
+  syntax. If you name one, the server gives the instance a new SOP
+  Instance UID, so it differs from the one in the ImagingStudy.
+- The command prints the transfer syntaxes it received. It warns when an
+  instance came in a syntax that can be lossy and you did not ask for it
+  as stored.
+- `as-stored` can return a lossy instance: that is how the server holds
+  it.
+
+### What is retrieved, and from where
+
+- Only an `Endpoint` of type `dicom-wado-rs` is retrieved from, and only
+  it gets the token. A viewer or QIDO-RS endpoint on the same study is
+  ignored.
+- A study with no WADO-RS endpoint is listed as `not retrievable`. That
+  is normal: a server can describe a study it cannot serve yet.
+- A series can have its own endpoint; it is used for that series.
+- The number of instances that come can differ from the number the
+  ImagingStudy lists. That is a note, not a failure.
+- The token is not sent across a redirect to another origin.
+- A server that is still fetching a study answers `503` with
+  `Retry-After`. The command waits and asks again, for searches and for
+  retrievals.
+- If a series or instance is refused, the rest is still stored, the
+  refusal is printed, and the exit code is 1.
+
+### What the command does not do
+
+The guide leaves these out of its first version, and so does the
+command: QIDO-RS search, launching a viewer, matching a patient between
+servers, and upload. It also does not use the optional WADO-RS frame,
+rendered and metadata requests, SMART Backend Services, or refresh
+tokens. A token from another flow can be passed with `--token`.
+
+### A real transcript
+
+Against the Argonaut reference sandbox (`https://imaging.argo.run`,
+sample data only; run 2026-12-10). Create a sandbox there, register a
+public client with the redirect URI `http://127.0.0.1:8765/callback`
+(the sandbox's `/connect` page does it), and sign in as the sample
+account `josh`.
+
+On that date the sandbox did not yet say which Patient the grant covers
+at its imaging server: its discovery has no `patient_reference_base`, and
+its token response has no `authorization_details`. So the plain command
+stops:
+
+```bash
+SANDBOX=https://imaging.argo.run/s/<your-sandbox-id>
+
+dcmjs patient-access --fhir-url "$SANDBOX/fhir" --client-id <your-client-id> --dry-run
+# patient-access: the token response names no Patient for .../imaging/fhir, which keeps
+# its Patient records at .../imaging/fhir — the launch patient "josh-example" is an id of
+# .../fhir and is not sent there; add --imaging-url .../imaging/fhir and --patient <that
+# server's id, or an absolute Patient URL>
+```
+
+`--patient` says who to search for:
 
 ```bash
 dcmjs patient-access \
-  --fhir-url https://imaging.argo.run/open/fhir \
-  --token dummy --patient 87a339d0-8cae-418e-89c7-8651e6aab3c6 \
-  --study-uid 1.3.6.1.4.1.37476.9000.163.4311018110517522394140143231184931061 \
-  --output ./pa-e2e --format part10
-# patient-access: 1 study for patient 87a339d0-8cae-418e-89c7-8651e6aab3c6 at https://imaging.argo.run/open/fhir
-#   1.3.6.1.4.1.37476.9000.163.43110181105...  [Upper Extremity]  endpoint=https://imaging.argo.run/open/wado/eyJhbGciOiJkaXIiLCJlbm...
-# patient-access: study 1.3.6.1.4.1.37476.9000.163.43110181105... → ./pa-e2e/studies/1.3.6.1.4.1.37476.9000.163.43110181105...
+  --fhir-url "$SANDBOX/fhir" --client-id <your-client-id> \
+  --patient josh-example \
+  --accession EXCR2012A --output ./pa-e2e --format part10
+# patient-access: open this URL in a browser to authorize:
+#   https://imaging.argo.run/s/.../authorize?response_type=code&client_id=...
+# patient-access: waiting for the redirect on http://127.0.0.1:8765/callback ...
+# patient-access: 1 study for patient josh-example at https://imaging.argo.run/s/.../imaging/fhir
+#   2.25.47343776404338541155855685162606855084  [WRIST LEFT AP LAT & OBL]  accession=EXCR2012A  endpoint=https://imaging.argo.run/s/.../wado/eyJhbGciOiJFZERTQSIs...
+# patient-access: study 2.25.47343776404338541155855685162606855084: 3 instances, as stored (transfer syntax 3 × 1.2.840.10008.1.2.1)
+# patient-access: study 2.25.47343776404338541155855685162606855084 → ./pa-e2e/studies/2.25.47343776404338541155855685162606855084
 # patient-access: 1 study retrieved to ./pa-e2e (part10)
 
-dcmjs dump ./pa-e2e/studies/*/series/*/instances/*/part10.dcm | grep -E "Modality|PatientName|SeriesDescription"
+dcmjs dump ./pa-e2e/studies/*/series/*/instances/*/part10.dcm | grep -E "Modality|Rows|Columns"
 # (0008,0060) CS Modality: CR
-# (0008,103E) LO SeriesDescription: Wrist LAT
-# (0010,0010) PN PatientName: Lopez^Camila Maria^^^
+# (0028,0010) US Rows: 2920
+# (0028,0011) US Columns: 2320
 ```
 
-Three CR instances (41 MB) came back over WADO-RS. Note two reference-server
-behaviors the command absorbs: its WADO endpoints are retrieve-only (no
-study-level QIDO — the source falls back to the study UID it already has),
-and it ignores the `identifier` search parameter (`--study-uid` narrows
-client-side as well).
+Three CR instances (39 MB) came back over WADO-RS. Without `--accession`
+the same sign-in lists six studies. The sandbox's WADO-RS endpoints offer
+series and instance retrieval only (no QIDO-RS, no frames), which is all
+the command asks for.
 
-The authorized flow against the same stack pairs the SMART sandbox with
-the token-validating configuration — this one genuinely requires
-interactive authorization in a browser, so it is a recipe, not a
-transcript:
+The same study with `--transfer-syntax lossless` came as JPEG Lossless
+SV1 and took 16 MB:
 
 ```bash
-# 1. Register/choose a patient in the SMART App Launch sandbox
-#    (https://launch.smarthealthit.org, R4, Patient Standalone Launch,
-#    redirect http://127.0.0.1:8765/callback — the sandbox accepts any
-#    client id).
-# 2. Authorize against the sandbox; search and retrieve from the
-#    token-validating imaging server:
 dcmjs patient-access \
-  --fhir-url "https://launch.smarthealthit.org/v/r4/sim/<launch-config>/fhir" \
-  --imaging-url https://imaging.argo.run/smart-sandbox/fhir \
-  --client-id whatever --scope "launch/patient patient/ImagingStudy.rs" \
-  --output ./sandbox-studies
-# A browser opens on the sandbox's authorization screen; pick the patient
-# and approve. The loopback catches the redirect, the token (and its
-# patient launch context — no --patient needed) comes back, and the
-# imaging server validates that token before serving the studies.
+  --fhir-url "$SANDBOX/fhir" --client-id <your-client-id> \
+  --patient josh-example --accession EXCR2012A \
+  --transfer-syntax lossless --output ./pa-lossless --format part10
+# patient-access: study 2.25.47343776404338541155855685162606855084: 3 instances, asked for lossless (transfer syntax 3 × 1.2.840.10008.1.2.4.70)
+
+dcmjs dump ./pa-lossless/studies/*/series/*/instances/*/part10.dcm | grep -E "TransferSyntaxUID|LossyImageCompression"
+# (0002,0010) UI TransferSyntaxUID: 1.2.840.10008.1.2.4.70
+# (0028,2110) CS LossyImageCompression: 00
 ```
 
 ---

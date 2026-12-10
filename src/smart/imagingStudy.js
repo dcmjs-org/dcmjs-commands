@@ -2,26 +2,43 @@
 //
 // The IG's finding-studies step: search the imaging FHIR endpoint for the
 // patient's ImagingStudy resources with their Endpoints included, then
-// resolve each study's WADO-RS base. The spec requires servers to support
-// `_include=ImagingStudy:endpoint`, but the Endpoint can come back three
-// ways — a Bundle entry (matched by fullUrl or relative reference), a
+// resolve where each study (and each series) is retrieved from. An
+// Endpoint can come back three ways — a Bundle entry (matched by fullUrl,
+// also a response-local `urn:uuid:`, or by relative reference), a
 // contained resource (`#id`), or an absolute fullUrl — so resolution
 // tries all three.
+//
+// Only an Endpoint of connection type `dicom-wado-rs` is a retrieval
+// target. A study can also list a viewer or a QIDO-RS Endpoint; those are
+// not retrieved from and never get the access token. A study can have no
+// retrieval Endpoint at all (metadata only, or not yet retrievable).
 
 import { stripTrailingSlash } from "./discovery.js";
 
+const CONNECTION_TYPE_SYSTEM =
+  "http://terminology.hl7.org/CodeSystem/endpoint-connection-type";
 const WADO_RS_CONNECTION_CODE = "dicom-wado-rs";
+const DICOM_UID_SYSTEM = "urn:dicom:uid";
+const ACCESSION_TYPE_SYSTEM = "http://terminology.hl7.org/CodeSystem/v2-0203";
+const ACCESSION_TYPE_CODE = "ACSN";
 
 /** `_lastUpdated` takes a FHIR search prefix; a bare date means "since". */
 const FHIR_DATE_PREFIX = /^(eq|ne|gt|ge|lt|le|sa|eb|ap)/;
 
 /**
  * Build the ImagingStudy search path per the IG:
- * `ImagingStudy?patient=<id>&_include=ImagingStudy:endpoint` plus the
- * optional `_lastUpdated` and `identifier` (StudyInstanceUID as
- * `urn:oid:<uid>`) narrowers.
+ * `ImagingStudy?patient=<patient>&_include=ImagingStudy:endpoint` plus the
+ * optional narrowers: `_lastUpdated`, and `identifier` for a
+ * StudyInstanceUID (`urn:dicom:uid|urn:oid:<uid>`) or an accession number
+ * (`<value>` or `<system>|<value>`). `patient` is an id of the server's
+ * own Patient namespace, or an absolute Patient URL.
  */
-export function buildImagingStudyQuery({ patient, lastUpdated, studyUid }) {
+export function buildImagingStudyQuery({
+  patient,
+  lastUpdated,
+  studyUid,
+  accession,
+}) {
   const params = new URLSearchParams();
   params.set("patient", patient);
   if (lastUpdated) {
@@ -34,7 +51,10 @@ export function buildImagingStudyQuery({ patient, lastUpdated, studyUid }) {
     const value = studyUid.startsWith("urn:oid:")
       ? studyUid
       : `urn:oid:${studyUid}`;
-    params.set("identifier", value);
+    params.append("identifier", `${DICOM_UID_SYSTEM}|${value}`);
+  }
+  if (accession) {
+    params.append("identifier", accession);
   }
   params.set("_include", "ImagingStudy:endpoint");
   return `/ImagingStudy?${params.toString()}`;
@@ -42,19 +62,63 @@ export function buildImagingStudyQuery({ patient, lastUpdated, studyUid }) {
 
 /**
  * The DICOM StudyInstanceUID of an ImagingStudy: the identifier with
- * system `urn:dicom:uid` (value `urn:oid:<uid>`), falling back to any
- * identifier value, with the urn:oid: prefix stripped.
+ * system `urn:dicom:uid` (value `urn:oid:<uid>`), with the urn:oid:
+ * prefix stripped. An identifier with no system counts only when its
+ * value is a `urn:oid:`; any other identifier (an accession number, an
+ * order number) is not a UID.
  */
 export function extractStudyInstanceUID(study) {
   const identifiers = study?.identifier ?? [];
   const preferred =
-    identifiers.find((id) => id?.system === "urn:dicom:uid") ??
-    identifiers.find((id) => typeof id?.value === "string");
-  const value = preferred?.value;
-  if (!value) {
-    return undefined;
-  }
-  return value.replace(/^urn:oid:/, "");
+    identifiers.find((id) => id?.system === DICOM_UID_SYSTEM && id.value) ??
+    identifiers.find(
+      (id) => !id?.system && String(id?.value).startsWith("urn:oid:")
+    );
+  return preferred?.value.replace(/^urn:oid:/, "");
+}
+
+/**
+ * The accession numbers of an ImagingStudy: the identifiers whose type
+ * has the code ACSN of the HL7 v2-0203 code system (the guide's
+ * `identifier[accession]`). A coding with no system counts too; ACSN of
+ * another code system does not. A study can have several, and `system`
+ * (the issuer) is present only when the server knows it.
+ * @returns {Array<{system: string|undefined, value: string}>}
+ */
+export function extractAccessions(study) {
+  return (study?.identifier ?? [])
+    .filter(
+      (id) =>
+        id?.value &&
+        (id.type?.coding ?? []).some(
+          (c) =>
+            c?.code === ACCESSION_TYPE_CODE &&
+            (!c.system || c.system === ACCESSION_TYPE_SYSTEM)
+        )
+    )
+    .map(({ system, value }) => ({ system, value }));
+}
+
+/**
+ * Whether an ImagingStudy has the identifier of an `identifier` search
+ * token: `<value>` (any system), `<system>|<value>`, or `|<value>` (an
+ * identifier with no system). It looks at the identifiers of the study
+ * and of the orders it is based on, whatever their type: a server may
+ * match an accession number it keeps in either place.
+ */
+export function matchesIdentifier(study, token) {
+  const bar = token.indexOf("|");
+  const system = bar < 0 ? undefined : token.slice(0, bar);
+  const value = bar < 0 ? token : token.slice(bar + 1);
+  const identifiers = [
+    ...(study?.identifier ?? []),
+    ...(study?.basedOn ?? []).map((reference) => reference?.identifier),
+  ];
+  return identifiers.some(
+    (id) =>
+      id?.value === value &&
+      (system === undefined || (id.system ?? "") === system)
+  );
 }
 
 function endpointFromBundle(bundle, reference) {
@@ -81,51 +145,66 @@ function endpointFromBundle(bundle, reference) {
   return undefined;
 }
 
+/** The codings of connectionType: a Coding (R4) or CodeableConcepts (R5). */
+function connectionCodings(endpoint) {
+  return [endpoint?.connectionType ?? []]
+    .flat()
+    .flatMap((ct) => (ct?.coding ? ct.coding : [ct]));
+}
+
 function isWadoRs(endpoint) {
-  const ct = endpoint.connectionType;
-  if (!ct) {
-    return false;
+  return connectionCodings(endpoint).some(
+    (c) =>
+      c?.code === WADO_RS_CONNECTION_CODE &&
+      (!c.system || c.system === CONNECTION_TYPE_SYSTEM)
+  );
+}
+
+function resolveReference(bundle, reference, study) {
+  if (reference.startsWith("#")) {
+    // Shape: contained resource
+    return (study?.contained ?? []).find((c) => c?.id === reference.slice(1));
   }
-  if (ct.code === WADO_RS_CONNECTION_CODE) {
-    return true;
-  }
-  return (ct.coding ?? []).some((c) => c?.code === WADO_RS_CONNECTION_CODE);
+  return endpointFromBundle(bundle, reference);
 }
 
 /**
- * Resolve a study's Endpoint resource from the search Bundle.
- * Prefers a dicom-wado-rs connectionType when several resolve.
- * @returns {Object} the FHIR Endpoint resource (with .address)
- * @throws when no referenced Endpoint with an address can be resolved
+ * The WADO-RS Endpoint among `references` (the `endpoint` list of a study
+ * or of a series), resolved against the Bundle and the study's contained
+ * resources. An Endpoint of another connection type is not a retrieval
+ * target and is ignored.
+ * @returns {Object|undefined} the FHIR Endpoint resource (with .address)
  */
-export function resolveEndpoint(bundle, study) {
-  const candidates = [];
-  for (const ref of study?.endpoint ?? []) {
-    const reference = ref?.reference;
-    if (!reference) {
-      continue;
-    }
-    let resource;
-    if (reference.startsWith("#")) {
-      // Shape: contained resource
-      resource = (study.contained ?? []).find(
-        (c) => c?.id === reference.slice(1)
-      );
-    } else {
-      resource = endpointFromBundle(bundle, reference);
-    }
-    if (resource?.resourceType === "Endpoint" && resource.address) {
-      candidates.push(resource);
+export function findWadoEndpoint(bundle, references, study) {
+  for (const ref of references ?? []) {
+    const resource = ref?.reference
+      ? resolveReference(bundle, ref.reference, study)
+      : undefined;
+    if (
+      resource?.resourceType === "Endpoint" &&
+      resource.address &&
+      isWadoRs(resource)
+    ) {
+      return resource;
     }
   }
-  const chosen = candidates.find(isWadoRs) ?? candidates[0];
+  return undefined;
+}
+
+/**
+ * Resolve a study's WADO-RS Endpoint resource from the search Bundle.
+ * @returns {Object} the FHIR Endpoint resource (with .address)
+ * @throws when the study has no resolvable dicom-wado-rs Endpoint
+ */
+export function resolveEndpoint(bundle, study) {
+  const chosen = findWadoEndpoint(bundle, study?.endpoint, study);
   if (!chosen) {
     const label = study?.id ? `ImagingStudy/${study.id}` : "an ImagingStudy";
     throw new Error(
-      `${label} came back without a resolvable Endpoint (no contained ` +
-        `resource, Bundle entry, or absolute reference matched) — ` +
-        `without Endpoint.address there is no WADO-RS base to retrieve ` +
-        `from; the imaging server did not honor ` +
+      `${label} came back without a resolvable dicom-wado-rs Endpoint ` +
+        `(no contained resource, Bundle entry, or absolute reference ` +
+        `matched) — without Endpoint.address there is no WADO-RS base ` +
+        `to retrieve from; the imaging server did not honor ` +
         `_include=ImagingStudy:endpoint, so report it or try another ` +
         `--imaging-url`
     );
@@ -135,17 +214,29 @@ export function resolveEndpoint(bundle, study) {
 
 /** Upper bound on followed `next` links, so a looping server cannot hang a run. */
 const MAX_SEARCH_PAGES = 100;
+/** How many times a 503 with Retry-After is waited out, per page. */
+const MAX_RETRIES = 5;
+/** The longest single wait a Retry-After can ask for. */
+const MAX_RETRY_AFTER_MS = 120_000;
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Search the imaging endpoint for the patient's studies and resolve each
- * one's WADO-RS base. Follows the Bundle `next` links, so a paged result
- * returns every study. A `next` link to a different origin is refused,
- * because each page request carries the access token. Endpoints resolve
- * against the entries of all pages (a server may include a shared
+ * Search the imaging endpoint for the patient's studies and resolve where
+ * each is retrieved from. Follows the Bundle `next` links, so a paged
+ * result returns every study. A `next` link to a different origin is
+ * refused, because each page request carries the access token. Endpoints
+ * resolve against the entries of all pages (a server may include a shared
  * Endpoint only once), and a study repeated across pages is kept once.
- * @returns {Promise<{url, bundle, studies: Array<{study, wadoBase,
- *   studyInstanceUID}>}>} `url` is the first page; `bundle` holds the
- *   entries of every page
+ * A 503 with Retry-After (the server is still collecting the answer) is
+ * waited out and the identical request repeated.
+ * @returns {Promise<{url, bundle, studies: Array<{study, studyInstanceUID,
+ *   accessions, wadoBase, seriesWadoBases}>, outcomes}>} `url` is the first
+ *   page; `bundle` holds the entries of every page. `wadoBase` is the
+ *   study-level WADO-RS base, or undefined when the study has none;
+ *   `seriesWadoBases` maps a series UID to the WADO-RS base that replaces
+ *   it for that series. `outcomes` lists the issues of OperationOutcome
+ *   entries, e.g. `code: "incomplete"` when a source did not answer.
  */
 export async function searchImagingStudies({
   imagingBase,
@@ -153,11 +244,13 @@ export async function searchImagingStudies({
   patient,
   lastUpdated,
   studyUid,
+  accession,
   fetchFn,
+  sleep = defaultSleep,
 }) {
   const url =
     stripTrailingSlash(imagingBase) +
-    buildImagingStudyQuery({ patient, lastUpdated, studyUid });
+    buildImagingStudyQuery({ patient, lastUpdated, studyUid, accession });
   const headers = { Accept: "application/fhir+json" };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -172,15 +265,16 @@ export async function searchImagingStudies({
     if (page > MAX_SEARCH_PAGES) {
       throw new Error(
         `ImagingStudy search ${url} returned more than ` +
-          `${MAX_SEARCH_PAGES} pages — narrow it with --last-updated or ` +
-          `--study-uid`
+          `${MAX_SEARCH_PAGES} pages — narrow it with --last-updated, ` +
+          `--study-uid or --accession`
       );
     }
     const bundle = await fetchSearchPage(
       doFetch,
       pageUrl,
       headers,
-      imagingBase
+      imagingBase,
+      sleep
     );
     firstBundle ??= bundle;
     entries.push(...(bundle.entry ?? []));
@@ -195,7 +289,7 @@ export async function searchImagingStudies({
     seen.add(studyInstanceUID);
     return true;
   });
-  return { url, bundle, studies };
+  return { url, bundle, studies, outcomes: outcomesFromBundle(bundle) };
 }
 
 /** The absolute `next` link of a search Bundle, or null on the last page. */
@@ -214,15 +308,51 @@ function nextPageUrl(bundle, pageUrl, origin) {
   return absolute.href;
 }
 
-async function fetchSearchPage(doFetch, url, headers, imagingBase) {
-  const response = await doFetch(url, { headers });
+/**
+ * The wait a Retry-After header asks for, in milliseconds (seconds or an
+ * HTTP date), capped; undefined when the header is absent or unreadable.
+ */
+function retryAfterMs(response) {
+  const value = response.headers?.get?.("retry-after");
+  if (!value) {
+    return undefined;
+  }
+  const ms = /^\s*\d+\s*$/.test(value)
+    ? Number(value) * 1000
+    : Date.parse(value) - Date.now();
+  if (!Number.isFinite(ms)) {
+    return undefined;
+  }
+  return Math.min(Math.max(ms, 0), MAX_RETRY_AFTER_MS);
+}
+
+async function fetchSearchPage(doFetch, url, headers, imagingBase, sleep) {
+  let response;
+  for (let attempt = 0; ; attempt++) {
+    response = await doFetch(url, { headers });
+    const wait = response.status === 503 ? retryAfterMs(response) : undefined;
+    if (wait === undefined) {
+      break;
+    }
+    if (attempt >= MAX_RETRIES) {
+      throw new Error(
+        `ImagingStudy search ${url} answered HTTP 503 with Retry-After ` +
+          `${MAX_RETRIES + 1} times and is still not ready — the imaging ` +
+          `server is collecting the studies; run the command again later`
+      );
+    }
+    await sleep(wait);
+  }
   if (response.status === 401 || response.status === 403) {
-    throw new Error(
-      `the imaging server at ${imagingBase} rejected the request with ` +
-        `HTTP ${response.status} — the token does not grant ` +
-        `patient/ImagingStudy access there; re-run the authorization ` +
-        `(tokens expire), or check --scope and that --imaging-url ` +
-        `belongs to the same trust network as --fhir-url`
+    throw Object.assign(
+      new Error(
+        `the imaging server at ${imagingBase} rejected the request with ` +
+          `HTTP ${response.status} — the token does not grant ` +
+          `patient/ImagingStudy access there for this patient; re-run the ` +
+          `authorization (tokens expire), or check --scope, --patient, and ` +
+          `that --imaging-url belongs to the same trust network as --fhir-url`
+      ),
+      { status: response.status }
     );
   }
   if (!response.ok) {
@@ -244,6 +374,18 @@ async function fetchSearchPage(doFetch, url, headers, imagingBase) {
   return bundle;
 }
 
+/** The issues of the OperationOutcome entries of a search Bundle. */
+function outcomesFromBundle(bundle) {
+  return (bundle.entry ?? [])
+    .filter((entry) => entry?.resource?.resourceType === "OperationOutcome")
+    .flatMap((entry) => entry.resource.issue ?? [])
+    .map((issue) => ({
+      severity: issue.severity,
+      code: issue.code,
+      text: issue.diagnostics ?? issue.details?.text,
+    }));
+}
+
 function studiesFromBundle(bundle) {
   const studies = [];
   for (const entry of bundle.entry ?? []) {
@@ -251,7 +393,6 @@ function studiesFromBundle(bundle) {
     if (study?.resourceType !== "ImagingStudy") {
       continue; // included Endpoints, OperationOutcomes, ...
     }
-    const endpoint = resolveEndpoint(bundle, study);
     const studyInstanceUID = extractStudyInstanceUID(study);
     if (!studyInstanceUID) {
       const label = study.id ? `ImagingStudy/${study.id}` : "an ImagingStudy";
@@ -262,10 +403,21 @@ function studiesFromBundle(bundle) {
           `identifier with system urn:dicom:uid`
       );
     }
+    const address = (endpoint) =>
+      endpoint ? stripTrailingSlash(endpoint.address) : undefined;
+    const seriesWadoBases = new Map();
+    for (const series of study.series ?? []) {
+      const base = address(findWadoEndpoint(bundle, series?.endpoint, study));
+      if (series?.uid && base) {
+        seriesWadoBases.set(series.uid, base);
+      }
+    }
     studies.push({
       study,
       studyInstanceUID,
-      wadoBase: stripTrailingSlash(endpoint.address),
+      accessions: extractAccessions(study),
+      wadoBase: address(findWadoEndpoint(bundle, study.endpoint, study)),
+      seriesWadoBases,
     });
   }
   return studies;
