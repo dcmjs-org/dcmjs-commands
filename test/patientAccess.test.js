@@ -100,11 +100,12 @@ function mockGlobalFetch(routes) {
  * for and reports one instance, as stored, per study.
  */
 function fakeDownload(calls = [], result = {}) {
-  return async ({ entry, token, directory }) => {
+  return async ({ entry, token, directory, accept }) => {
     calls.push({
       studyInstanceUID: entry.studyInstanceUID,
       wadoBase: entry.wadoBase,
       token,
+      accept,
       directory,
       directoryExisted: fs.existsSync(directory),
     });
@@ -112,6 +113,7 @@ function fakeDownload(calls = [], result = {}) {
       files: 1,
       expected: undefined,
       failed: [],
+      widened: [],
       transferSyntaxes: { "1.2.840.10008.1.2.4.70": 1 },
       unreachableSeries: [],
       ...result,
@@ -160,6 +162,16 @@ describe("flag validation (exit 2, corrective, no network)", () => {
         "redirect-port": "not-a-port",
       },
       /--redirect-port|between 1 and 65535/,
+    ],
+    [
+      {
+        "fhir-url": "https://x",
+        token: "t",
+        patient: "p",
+        "dry-run": true,
+        "transfer-syntax": "jpeg",
+      },
+      /--transfer-syntax "jpeg".*as-stored, lossless, uncompressed/s,
     ],
   ];
 
@@ -350,7 +362,9 @@ describe("retrieval leg (injected DicomAccess fakes)", () => {
     // default format is the Static-DICOMweb tree
     expect(calls.stored[0].storeOptions.part10).toBe(false);
     expect(calls.stored[0].storeOptions.frames).toBe(true);
-    expect(out).toMatch(/1 instance as stored \(transfer syntax 1 × 1\.2\.840/);
+    expect(out).toMatch(
+      /1 instance, as stored \(transfer syntax 1 × 1\.2\.840/
+    );
     expect(out).toMatch(/2 studies retrieved to \/tmp\/pa-out \(dicomweb\)/);
   });
 
@@ -375,6 +389,65 @@ describe("retrieval leg (injected DicomAccess fakes)", () => {
     expect(calls.stored).toHaveLength(2);
     expect(err).toMatch(/series 1\.2\.3\.4\.1 was not retrieved \(HTTP 406/);
     expect(err).toMatch(/2 of 2 studies came back incomplete/);
+  });
+
+  test("--transfer-syntax reaches the download as an Accept header, and the summary", async () => {
+    mockGlobalFetch([["/ImagingStudy?", jsonResponse(BUNDLE)]]);
+    const { createAccess } = makeFakes();
+    const downloads = [];
+    const { code, out, err } = await run(
+      {
+        "imaging-url": "https://img.example/fhir",
+        token: "t",
+        patient: "p1",
+        output: "/tmp/pa-out",
+        "transfer-syntax": "lossless",
+      },
+      {
+        createAccess,
+        download: fakeDownload(downloads, {
+          files: 3,
+          widened: [{ seriesUID: "1.2.3.4.1", sopInstanceUID: "1.2.3.4.1.1" }],
+          transferSyntaxes: {
+            "1.2.840.10008.1.2.4.90": 1,
+            "1.2.840.10008.1.2.4.50": 1,
+            "not stated": 1,
+          },
+        }),
+      }
+    );
+    expect(code).toBe(0);
+    expect(downloads[0].accept).toMatch(
+      /transfer-syntax=1\.2\.840\.10008\.1\.2\.4\.90; q=1\.0, .*1\.2\.840\.10008\.1\.2\.1; q=0\.5$/
+    );
+    expect(out).toMatch(/3 instances, asked for lossless \(transfer syntax /);
+    expect(err).toMatch(
+      /1 of the 3 instances of 1\.2\.3\.4 came as stored.*not in a transfer syntax that was asked for/s
+    );
+    expect(err).toMatch(/1 instance of 1\.2\.3\.4 .*can be lossy/s);
+    expect(err).toMatch(
+      /did not state the transfer syntax of 1 instance of 1\.2\.3\.4/
+    );
+  });
+
+  test("the default asks for each instance as stored", async () => {
+    mockGlobalFetch([["/ImagingStudy?", jsonResponse(BUNDLE)]]);
+    const { createAccess } = makeFakes();
+    const downloads = [];
+    const { code, err } = await run(
+      {
+        "imaging-url": "https://img.example/fhir",
+        token: "t",
+        patient: "p1",
+        output: "/tmp/pa-out",
+      },
+      { createAccess, download: fakeDownload(downloads) }
+    );
+    expect(code).toBe(0);
+    expect(downloads[0].accept).toBe(
+      'multipart/related; type="application/dicom"; transfer-syntax=*'
+    );
+    expect(err).toBe("");
   });
 
   test("--format part10 flips the store preset", async () => {
@@ -427,6 +500,8 @@ describe("cli wiring", () => {
         "t",
         "--patient",
         "p1",
+        "--transfer-syntax",
+        "uncompressed",
         "--dry-run",
       ],
       stdout: out.write,
@@ -447,6 +522,7 @@ describe("cli wiring", () => {
     expect(code).toBe(0);
     expect(out.lines.join("\n")).toMatch(/SMART/);
     expect(out.lines.join("\n")).toMatch(/--paste-code/);
+    expect(out.lines.join("\n")).toMatch(/--transfer-syntax/);
   });
 });
 

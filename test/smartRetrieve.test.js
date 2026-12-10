@@ -218,6 +218,97 @@ describe("downloadStudy", () => {
     expect(result).toMatchObject({ files: 4, expected: 3, failed: [] });
   });
 
+  test("sends the Accept header it is given", async () => {
+    const accept =
+      'multipart/related; type="application/dicom"; transfer-syntax=1.2.840.10008.1.2.1';
+    const calls = mockFetch(() => multipart(["A"], "1.2.840.10008.1.2.1"));
+    const result = await downloadStudy({
+      entry: entry(),
+      token: "tok",
+      directory,
+      accept,
+    });
+    expect(calls.map((c) => c.options.headers.Accept)).toEqual([
+      accept,
+      accept,
+    ]);
+    expect(result.widened).toEqual([]);
+  });
+
+  test("406 for an instance in the syntaxes asked for is asked again as stored", async () => {
+    const accept =
+      'multipart/related; type="application/dicom"; transfer-syntax=1.2.840.10008.1.2.1';
+    const calls = mockFetch((url, n) => {
+      const wide = calls[n - 1].options.headers.Accept.endsWith("=*");
+      if (url.endsWith("/series/1.2.3.1")) return status(406);
+      if (url.endsWith("/instances/1.2.3.1.1")) {
+        return wide ? multipart(["W"], "1.2.840.10008.1.2.4.50") : status(406);
+      }
+      // 1.2.3.1.2 cannot be sent at all
+      if (url.endsWith("/instances/1.2.3.1.2")) return status(406);
+      return multipart(["X"], "1.2.840.10008.1.2.1");
+    });
+    const result = await downloadStudy({
+      entry: entry(),
+      token: "tok",
+      directory,
+      accept,
+    });
+    expect(
+      calls.map((c) => [
+        c.url.replace(`${BASE}/studies/1.2.3`, ""),
+        c.options.headers.Accept.endsWith("=*") ? "*" : "asked",
+      ])
+    ).toEqual([
+      ["/series/1.2.3.1", "asked"],
+      ["/series/1.2.3.1/instances/1.2.3.1.1", "asked"],
+      ["/series/1.2.3.1/instances/1.2.3.1.1", "*"],
+      ["/series/1.2.3.1/instances/1.2.3.1.2", "asked"],
+      ["/series/1.2.3.1/instances/1.2.3.1.2", "*"],
+      ["/series/1.2.3.2", "asked"],
+    ]);
+    expect(result.files).toBe(2);
+    expect(result.widened).toEqual([
+      { seriesUID: "1.2.3.1", sopInstanceUID: "1.2.3.1.1" },
+    ]);
+    expect(result.failed).toEqual([
+      { seriesUID: "1.2.3.1", sopInstanceUID: "1.2.3.1.2", status: 406 },
+    ]);
+  });
+
+  test("406 for a study that lists no series is asked again as stored", async () => {
+    const accept =
+      'multipart/related; type="application/dicom"; transfer-syntax=1.2.840.10008.1.2.1';
+    const calls = mockFetch((url, n) =>
+      n === 1 ? status(406) : multipart(["A", "B"], "1.2.840.10008.1.2.4.90")
+    );
+    const result = await downloadStudy({
+      entry: entry({ study: { status: "available" } }),
+      token: "tok",
+      directory,
+      accept,
+    });
+    expect(calls.map((c) => c.url)).toEqual([
+      `${BASE}/studies/1.2.3`,
+      `${BASE}/studies/1.2.3`,
+    ]);
+    expect(calls[1].options.headers.Accept).toMatch(/transfer-syntax=\*$/);
+    expect(result.files).toBe(2);
+    expect(result.widened).toEqual([{}]);
+    expect(result.failed).toEqual([]);
+  });
+
+  test("as stored has nothing wider to ask for: a 406 is not repeated", async () => {
+    const calls = mockFetch(() => status(406));
+    const result = await downloadStudy({
+      entry: entry({ study: { status: "available" } }),
+      token: "tok",
+      directory,
+    });
+    expect(calls).toHaveLength(1);
+    expect(result.failed).toEqual([{ status: 406 }]);
+  });
+
   test("a refused series is recorded and the other series still come", async () => {
     mockFetch((url) =>
       url.endsWith("/series/1.2.3.1") ? status(403) : multipart(["C"])

@@ -8,10 +8,11 @@
 // - no QIDO-RS: the SMART token covers WADO-RS retrieval, not search;
 // - no frames, no metadata: a server only has to offer series and
 //   instance retrieval.
-// Each instance is asked for as the server stores it
+// By default each instance is asked for as the server stores it
 // (`transfer-syntax=*`). Without that parameter a server converts to
 // uncompressed Explicit VR Little Endian, which is larger and is not what
-// a copy of the study should hold.
+// a copy of the study should hold. The caller can name other transfer
+// syntaxes (see transferSyntax.js).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -86,27 +87,36 @@ function retryAfterMs(value) {
  * with the bytes the server sent.
  *
  * A 503 with Retry-After (the server is still fetching the study from its
- * archive) is waited out and the identical request repeated. A 406 for a
- * series (the server cannot give every instance in an accepted transfer
- * syntax) falls back to the instances of that series one by one. Any
- * other refusal is recorded in `failed` and the rest of the study still
- * comes. The count of files can differ from what the ImagingStudy lists;
- * that alone is not a failure.
+ * archive) is waited out and the identical request repeated. A 406 (the
+ * server cannot give every instance in an accepted transfer syntax) is
+ * asked again more narrowly, then more widely:
+ * - a series: its instances one by one, with the same Accept;
+ * - an instance, or a request with no instances to fall back to: once
+ *   more as stored (`transfer-syntax=*`), unless that was the Accept.
+ *   What then came is listed in `widened`.
+ * Any other refusal is recorded in `failed` and the rest of the study
+ * still comes. The count of files can differ from what the ImagingStudy
+ * lists; that alone is not a failure.
  *
  * @param {Object} args
  * @param {Object} args.entry - a study of searchImagingStudies
  * @param {string} [args.token] - the SMART access token
  * @param {string} args.directory - an existing directory for the files
+ * @param {string} [args.accept] - the Accept header; as stored by default
  * @param {Function} [args.sleep] - waits a number of milliseconds
  * @returns {Promise<{files: number, expected: number|undefined,
  *   failed: Array<{seriesUID?: string, sopInstanceUID?: string,
- *   status: number}>, transferSyntaxes: Object<string, number>,
- *   unreachableSeries: string[]}>}
+ *   status: number}>, widened: Array<{seriesUID?: string,
+ *   sopInstanceUID?: string}>, transferSyntaxes: Object<string, number>,
+ *   unreachableSeries: string[]}>} `widened` are the requests that the
+ *   server refused in the transfer syntaxes of `accept` and answered as
+ *   stored
  */
 export async function downloadStudy({
   entry,
   token,
   directory,
+  accept = PART10_ACCEPT,
   sleep = defaultSleep,
 }) {
   const plan = retrievalPlan(entry);
@@ -122,19 +132,20 @@ export async function downloadStudy({
     files: 0,
     expected: plan.expectedInstances,
     failed: [],
+    widened: [],
     transferSyntaxes: {},
     unreachableSeries: plan.unreachableSeries,
   };
 
   /** One WADO-RS request; saves every part. Returns an HTTP error status. */
-  const retrieve = async (wadoBase, seriesUID, sopInstanceUID) => {
+  const retrieve = async (wadoBase, seriesUID, sopInstanceUID, as = accept) => {
     for (let attempt = 0; ; attempt++) {
       try {
         const parts = await clientFor(wadoBase).retrieveInstance(
           entry.studyInstanceUID,
           seriesUID,
           sopInstanceUID,
-          { accept: PART10_ACCEPT }
+          { accept: as }
         );
         for await (const { headers: partHeaders, body } of parts) {
           result.files++;
@@ -164,28 +175,47 @@ export async function downloadStudy({
     }
   };
 
+  /**
+   * One request that has nothing narrower to fall back to. A 406 is asked
+   * again as stored. Records what happened; returns nothing.
+   */
+  const retrieveOrWiden = async (wadoBase, seriesUID, sopInstanceUID) => {
+    const what = {
+      ...(seriesUID && { seriesUID }),
+      ...(sopInstanceUID && { sopInstanceUID }),
+    };
+    let status = await retrieve(wadoBase, seriesUID, sopInstanceUID);
+    if (status === 406 && accept !== PART10_ACCEPT) {
+      status = await retrieve(
+        wadoBase,
+        seriesUID,
+        sopInstanceUID,
+        PART10_ACCEPT
+      );
+      if (status === undefined) {
+        result.widened.push(what);
+      }
+    }
+    if (status !== undefined) {
+      result.failed.push({ ...what, status });
+    }
+  };
+
   for (const { wadoBase, seriesUID, instanceUIDs } of plan.requests) {
+    if (instanceUIDs.length === 0) {
+      await retrieveOrWiden(wadoBase, seriesUID);
+      continue;
+    }
     const status = await retrieve(wadoBase, seriesUID);
     if (status === undefined) {
       continue;
     }
-    if (status !== 406 || instanceUIDs.length === 0) {
-      result.failed.push({ ...(seriesUID && { seriesUID }), status });
+    if (status !== 406) {
+      result.failed.push({ seriesUID, status });
       continue;
     }
     for (const sopInstanceUID of instanceUIDs) {
-      const instanceStatus = await retrieve(
-        wadoBase,
-        seriesUID,
-        sopInstanceUID
-      );
-      if (instanceStatus !== undefined) {
-        result.failed.push({
-          seriesUID,
-          sopInstanceUID,
-          status: instanceStatus,
-        });
-      }
+      await retrieveOrWiden(wadoBase, seriesUID, sopInstanceUID);
     }
   }
   return result;

@@ -38,6 +38,11 @@ import {
 import { searchImagingStudies } from "../smart/imagingStudy.js";
 import { downloadStudy, retrievalPlan } from "../smart/retrieve.js";
 import {
+  acceptFor,
+  canBeLossy,
+  transferSyntaxLabel,
+} from "../smart/transferSyntax.js";
+import {
   buildFhirLayer,
   writeFhirLayer,
   collectStudyNaturals,
@@ -72,6 +77,17 @@ and retrieve each study over WADO-RS with the same Bearer token.
     -o, --output <dir>      destination directory (required unless --dry-run)
     --format <fmt>          part10 | dicomweb (default: dicomweb, the
                             Static-DICOMweb tree)
+    --transfer-syntax <ts>  the transfer syntax to ask WADO-RS for:
+                              as-stored     each instance as the server
+                                            holds it (default)
+                              lossless      JPEG 2000 Lossless, JPEG-LS
+                                            Lossless or JPEG Lossless,
+                                            else uncompressed
+                              uncompressed  Explicit VR Little Endian
+                              <uid>[,<uid>] these transfer syntax UIDs,
+                                            most wanted first
+                            an instance the server cannot send that way
+                            is asked for as stored, with a warning
     --fhir                  also write the FHIR layer under <output>/fhir
     --dry-run               stop after listing studies and endpoints
     --allow-cross-origin-endpoints
@@ -207,7 +223,7 @@ function validateFlags(values) {
         `loopback listener cannot start; pass a number between 1 and 65535`
     );
   }
-  return { format, port };
+  return { format, port, accept: acceptFor(values["transfer-syntax"]) };
 }
 
 /** The interactive App Launch leg; returns {token, tokenResponse}. */
@@ -305,6 +321,54 @@ function imagingEndpoints(values, config, fhirUrl) {
 /** `ACC-1`, or `ACC-1, ACC-2`, for the study listing. */
 function accessionLabel(accessions) {
   return accessions.map((accession) => accession.value).join(", ");
+}
+
+/**
+ * What the transfer syntaxes of a download say that the user should know:
+ * instances that came as stored because the server could not send what
+ * was asked for, instances in a syntax that can be lossy when a lossy
+ * one was not what the server holds, and parts with no syntax stated.
+ */
+function reportTransferSyntaxes({
+  result,
+  studyInstanceUID,
+  asStored,
+  stderr,
+}) {
+  const count = (n) => `${n} ${n === 1 ? "instance" : "instances"}`;
+  const widened = result.widened?.length ?? 0;
+  if (widened > 0) {
+    // A widened whole-study or whole-series request has no instance count.
+    const some = result.widened.every((w) => w.sopInstanceUID);
+    stderr(
+      `patient-access: warning: ` +
+        `${some ? `${widened} of the ${count(result.files)}` : "instances"} ` +
+        `of ${studyInstanceUID} came as stored: the server could not send ` +
+        `them in --transfer-syntax, so they are not in a transfer syntax ` +
+        `that was asked for`
+    );
+  }
+  let lossy = 0;
+  for (const [uid, n] of Object.entries(result.transferSyntaxes)) {
+    lossy += canBeLossy(uid) ? n : 0;
+  }
+  // As stored, a lossy syntax is what the server holds, and is expected.
+  if (lossy > 0 && !asStored) {
+    stderr(
+      `patient-access: warning: ${count(lossy)} of ${studyInstanceUID} ` +
+        `${lossy === 1 ? "is" : "are"} in a transfer syntax that can be ` +
+        `lossy; (0028,2110) Lossy Image Compression of each says whether ` +
+        `it is`
+    );
+  }
+  const unstated = result.transferSyntaxes["not stated"] ?? 0;
+  if (unstated > 0) {
+    stderr(
+      `patient-access: note: the server did not state the transfer ` +
+        `syntax of ${count(unstated)} of ` +
+        `${studyInstanceUID}; the file meta information of each has it`
+    );
+  }
 }
 
 export async function runPatientAccess({
@@ -567,15 +631,27 @@ export async function runPatientAccess({
       // directory, and that is removed whatever happens next.
       const stage = fs.mkdtempSync(path.join(os.tmpdir(), "patient-access-"));
       try {
-        const result = await download({ entry, token, directory: stage });
+        const result = await download({
+          entry,
+          token,
+          directory: stage,
+          accept: flags.accept,
+        });
         const syntaxes = Object.entries(result.transferSyntaxes)
           .map(([uid, count]) => `${count} × ${uid}`)
           .join(", ");
         stdout(
           `patient-access: study ${studyInstanceUID}: ${result.files} ` +
-            `${result.files === 1 ? "instance" : "instances"} as stored` +
+            `${result.files === 1 ? "instance" : "instances"}, ` +
+            `${transferSyntaxLabel(values["transfer-syntax"])}` +
             `${syntaxes ? ` (transfer syntax ${syntaxes})` : ""}`
         );
+        reportTransferSyntaxes({
+          result,
+          studyInstanceUID,
+          asStored: flags.accept === acceptFor(),
+          stderr,
+        });
         if (result.expected !== undefined && result.expected !== result.files) {
           stderr(
             `patient-access: note: the ImagingStudy lists ` +

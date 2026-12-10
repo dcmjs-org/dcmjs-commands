@@ -199,6 +199,7 @@ const COMMANDS = {
       accession: { type: "string" },
       output: { type: "string", short: "o" },
       format: { type: "string" },
+      "transfer-syntax": { type: "string" },
       fhir: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
       "allow-cross-origin-endpoints": { type: "boolean", default: false },
