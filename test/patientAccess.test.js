@@ -755,12 +755,42 @@ describe("SMART Imaging Access dec-10 draft (several endpoints, Patient namespac
     expect(out).toMatch(/7\.8\.9 +not retrievable \(no WADO-RS endpoint\)/);
   });
 
-  test("without a binding, a server that refuses the launch id is skipped with a warning", async () => {
+  test("without a binding, the launch id is not sent to a server with its own Patient records", async () => {
+    const { code, out, err, calls } = await launch({ patient: "123" });
+    expect(code).toBe(0);
+    // anchored to the authorized server: the launch Patient's own URL,
+    // with a warning that the grant did not name it
+    expect(searchOf(calls, FACADE).get("patient")).toBe(
+      `${CLINICAL}/Patient/123`
+    );
+    expect(err).toMatch(
+      /imaging\.example\.org\/fhir.*names no Patient.*launch patient/s
+    );
+    // its own Patient records and no binding: no request at all
+    expect(calls.some((c) => c.url.startsWith(`${RIS}/ImagingStudy`))).toBe(
+      false
+    );
+    expect(err).toMatch(
+      /skipped an imaging endpoint.*names no Patient for https:\/\/ris\.example\.org\/fhir.*--patient/s
+    );
+    expect(out).toMatch(/1 study/);
+  });
+
+  test("an anchored server that refuses the unnamed launch Patient is skipped", async () => {
     const calls = mockGlobalFetch([
       routes[0],
-      routes[1],
-      [`${RIS}/ImagingStudy`, jsonResponse({}, 403)],
-      ["/token", jsonResponse({ access_token: "tok", patient: "123" })],
+      [`${FACADE}/ImagingStudy`, jsonResponse({}, 403)],
+      [
+        "/token",
+        jsonResponse({
+          access_token: "tok",
+          patient: "123",
+          authorization_details: [
+            { type: "smart_on_fhir", locations: [RIS], patient: "987" },
+          ],
+        }),
+      ],
+      routes[2],
     ]);
     let authUrl;
     const { code, out, err } = await run(
@@ -776,14 +806,40 @@ describe("SMART Imaging Access dec-10 draft (several endpoints, Patient namespac
       }
     );
     expect(code).toBe(0);
-    // anchored to the authorized server: the absolute Patient URL
-    expect(searchOf(calls, FACADE).get("patient")).toBe(
-      `${CLINICAL}/Patient/123`
+    expect(searchOf(calls, RIS).get("patient")).toBe("987");
+    expect(err).toMatch(
+      /skipped an imaging endpoint.*imaging\.example\.org.*403/s
     );
-    // its own Patient records and no binding: the launch id is tried
-    expect(searchOf(calls, RIS).get("patient")).toBe("123");
-    expect(err).toMatch(/skipped an imaging endpoint.*ris\.example\.org.*403/s);
-    expect(out).toMatch(/1 study/);
+    expect(out).toMatch(/2 studies/);
+  });
+
+  test("when the grant names a Patient for no endpoint, the run fails and says what to pass", async () => {
+    const calls = mockGlobalFetch([
+      [
+        "/.well-known/smart-configuration",
+        jsonResponse({
+          ...CONFIG,
+          associated_endpoints: [CONFIG.associated_endpoints[1]],
+        }),
+      ],
+      ["/token", jsonResponse({ access_token: "tok", patient: "123" })],
+    ]);
+    let authUrl;
+    const { code, err } = await run(
+      { "fhir-url": CLINICAL, "client-id": "app", "dry-run": true },
+      {
+        openBrowser: (url) => {
+          authUrl = new URL(url);
+        },
+        listen: async () => ({
+          code: "c1",
+          state: authUrl.searchParams.get("state"),
+        }),
+      }
+    );
+    expect(code).toBe(1);
+    expect(calls.some((c) => c.url.includes("/ImagingStudy"))).toBe(false);
+    expect(err).toMatch(/names no Patient for https:\/\/ris.*--patient/s);
   });
 
   test("a bare --patient id is not sent to a server with its own Patient records", async () => {

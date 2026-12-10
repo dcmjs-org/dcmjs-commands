@@ -431,7 +431,7 @@ export async function runPatientAccess({
         if (verified || err.status !== 403) {
           throw err;
         }
-        // The launch id was only a guess at this server, and it said no.
+        // The grant did not name this Patient for the server, and it said no.
         skipped.push(
           `${endpoint.url} refused the launch patient "${patient}" ` +
             `(HTTP 403), and the token response names no Patient for that ` +
@@ -439,6 +439,13 @@ export async function runPatientAccess({
             `--imaging-url ${endpoint.url} and --patient <id>`
         );
         continue;
+      }
+      if (!verified) {
+        stderr(
+          `patient-access: warning: the token response names no Patient ` +
+            `for ${endpoint.url}; it was searched with the launch patient ` +
+            `${patient}`
+        );
       }
       searched.push({ endpoint, patient, url: result.url });
       for (const outcome of result.outcomes) {

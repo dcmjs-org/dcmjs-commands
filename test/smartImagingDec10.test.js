@@ -142,24 +142,21 @@ describe("patientForEndpoint", () => {
     );
   });
 
-  test("an endpoint anchored to the authorized server gets the absolute Patient URL", () => {
+  test("an endpoint anchored to the authorized server, with no binding, gets the launch Patient's URL, unverified", () => {
+    // The grant should name the absolute Patient for an anchored endpoint.
+    // The URL of the launch Patient at its own server carries no id to
+    // another server, so it is tried, and the server decides.
     expect(
       patientForEndpoint({
         endpoint: facade,
         token: { patient: "123" },
         authorizedBase: `${CLINICAL}/`,
-      }).patient
-    ).toBe(`${CLINICAL}/Patient/123`);
-  });
-
-  test("where nothing names the Patient, the launch id is tried and marked unverified", () => {
-    expect(
-      patientForEndpoint({
-        endpoint: ris,
-        token: { patient: "123" },
-        authorizedBase: CLINICAL,
       })
-    ).toEqual({ patient: "123", source: "launch context", verified: false });
+    ).toEqual({
+      patient: `${CLINICAL}/Patient/123`,
+      source: "launch context",
+      verified: false,
+    });
     expect(
       patientForEndpoint({
         endpoint: facade,
@@ -167,6 +164,47 @@ describe("patientForEndpoint", () => {
         authorizedBase: CLINICAL,
       }).verified
     ).toBe(true);
+  });
+
+  test("a launch id is never carried to a server with its own Patient records", () => {
+    expect(() =>
+      patientForEndpoint({
+        endpoint: ris,
+        token: { patient: "123" },
+        authorizedBase: CLINICAL,
+      })
+    ).toThrow(
+      /names no Patient for https:\/\/ris\.example\.org\/fhir.*--patient/s
+    );
+  });
+
+  test("a grant entry with no patient inherits the top-level one, at a server with its own records", () => {
+    const inherited = {
+      patient: "123",
+      authorization_details: [
+        { type: "smart_on_fhir", locations: [RIS, FACADE] },
+      ],
+    };
+    expect(
+      patientForEndpoint({
+        endpoint: ris,
+        token: inherited,
+        authorizedBase: CLINICAL,
+      })
+    ).toEqual({
+      patient: "123",
+      source: "authorization_details",
+      verified: true,
+    });
+    // an anchored endpoint needs its absolute Patient named: a bare id is
+    // not moved under the anchor on the word of discovery alone
+    expect(
+      patientForEndpoint({
+        endpoint: facade,
+        token: inherited,
+        authorizedBase: CLINICAL,
+      }).verified
+    ).toBe(false);
   });
 
   test("--patient is local to the endpoint, and absolute when it is anchored elsewhere", () => {
@@ -188,14 +226,14 @@ describe("patientForEndpoint", () => {
     ).toBe("https://elsewhere.example.org/fhir/Patient/9");
   });
 
-  test("an endpoint that discovery does not describe gets the launch patient as it is", () => {
-    expect(
+  test("an endpoint that discovery does not describe is not given the launch id", () => {
+    expect(() =>
       patientForEndpoint({
         endpoint: { url: RIS, patientReferenceBase: null },
         token: { patient: "123" },
         authorizedBase: CLINICAL,
       })
-    ).toEqual({ patient: "123", source: "launch context", verified: false });
+    ).toThrow(/names no Patient.*--patient/s);
   });
 
   test("no patient anywhere is a corrective error", () => {
